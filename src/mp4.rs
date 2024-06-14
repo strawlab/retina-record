@@ -798,7 +798,7 @@ async fn copy<'a>(
     loop {
         tokio::select! {
             pkt = session.next() => {
-                match pkt.ok_or_else(|| anyhow!("EOF"))?? {
+                match pkt.ok_or_else(|| anyhow!("RTSP session demuxer received end of stream"))?? {
                     CodecItem::VideoFrame(f) => {
                         let stream = &session.streams()[f.stream_id()];
                         let start_ctx = *f.start_ctx();
