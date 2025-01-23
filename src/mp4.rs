@@ -675,7 +675,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                 let json_buf = serde_json::to_vec(&FrameInfo::new(frame.timestamp())).unwrap();
                 let rbsp_buf = udu_to_rbsp(FrameInfo::uuid(), &json_buf);
                 // Because RBSP is JSON and header, emulation protection is not
-                // needed because there are no consequtive null bytes. Thus, the
+                // needed because there are no consecutive null bytes. Thus, the
                 // RBSP is the EBSP for this case.
                 let ebsp_buf = rbsp_buf;
                 buf_to_avcc(&ebsp_buf)
