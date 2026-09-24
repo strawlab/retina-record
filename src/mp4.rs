@@ -83,6 +83,9 @@ where
     let sec_since_epoch: u32 = elapsed.num_seconds().try_into()?;
     let nanos = elapsed.subsec_nanos();
     let frac = nanos as f64 / 1e9;
+    // Strictly, the NTP fraction is in units of 2^-32 seconds, so this should
+    // scale by 2^32 rather than u32::MAX. The difference is under 0.25 ns, far
+    // below the precision of the clocks involved, so it is left as is.
     let frac_int = (frac * f64::from(u32::MAX)).round() as u32;
     let val = (u64::from(sec_since_epoch) << 32) + u64::from(frac_int);
     Ok(retina::NtpTimestamp(val))
