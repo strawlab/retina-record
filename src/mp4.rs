@@ -604,7 +604,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                                 &parameters
                                     .mp4_sample_entry()
                                     .build()
-                                    .expect("all added streams have sample entries"),
+                                    .context("selected audio streams have an .mp4 sample entry")?,
                             );
                         });
                         self.audio_trak.write_common_stbl_parts(buf)?;
@@ -983,7 +983,10 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
     let (start, wait_dur) = if let Some(start) = &opts.start {
         let now = chrono::Local::now();
         let dt = chrono::NaiveDateTime::new(now.date_naive(), *start);
-        let start = dt.and_local_timezone(chrono::Local).unwrap();
+        let start = dt
+            .and_local_timezone(chrono::Local)
+            .single()
+            .ok_or_else(|| anyhow!("Start time {dt} is ambiguous or skipped in local time"))?;
         let wait_dur = start - now;
         (start, wait_dur)
     } else {
@@ -1064,8 +1067,8 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
             .find_map(|(i, s)| match s.parameters() {
                 // Only consider audio streams that can produce a .mp4 sample
                 // entry.
-                Some(retina::codec::ParametersRef::Audio(a)) if a.rfc6381_codec().is_some() => {
-                    tracing::info!("Using {} audio stream (rfc 6381 codec {})", s.encoding_name(), a.rfc6381_codec().unwrap());
+                Some(retina::codec::ParametersRef::Audio(a)) if a.mp4_sample_entry().build().is_ok() => {
+                    tracing::info!("Using {} audio stream (rfc 6381 codec {})", s.encoding_name(), a.rfc6381_codec().unwrap_or("unknown"));
                     Some((i, Box::new(a.clone())))
                 }
                 _ if s.media() == "audio" => {
