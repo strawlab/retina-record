@@ -26,6 +26,27 @@ jobs:
       - name: Docs
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --document-private-items
 
+  # THIRD-PARTY-LICENSES is bundled into every release archive. Fail if a
+  # dependency change (e.g. from Dependabot) left it out of date.
+  third-party-licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install cargo-bundle-licenses
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-bundle-licenses
+      - name: Check THIRD-PARTY-LICENSES is up to date
+        run: |
+          if grep -n 'NOT FOUND' THIRD-PARTY-LICENSES; then
+            echo "::error::THIRD-PARTY-LICENSES has a license text marked NOT FOUND (see CONTRIBUTING.md)."
+            exit 1
+          fi
+          cargo bundle-licenses --format yaml --prefer MIT --previous THIRD-PARTY-LICENSES \
+            --check-previous --output "$RUNNER_TEMP/THIRD-PARTY-LICENSES" \
+            || { echo "::error::THIRD-PARTY-LICENSES is out of date; regenerate it (see CONTRIBUTING.md)."; exit 1; }
+
   test:
     strategy:
       fail-fast: false

@@ -35,22 +35,57 @@ imperative, lowercase, and free of a trailing period. When using squash merge,
 make the pull request title follow the same format because it becomes the
 commit subject.
 
+## Third-party licenses
+
+`THIRD-PARTY-LICENSES` collects the license texts of the dependencies and is
+bundled into every release archive. If you add, remove, or upgrade a
+dependency (Dependabot PRs included), regenerate it with
+[cargo-bundle-licenses](https://crates.io/crates/cargo-bundle-licenses):
+
+```shell
+cargo bundle-licenses --format yaml --prefer MIT --previous THIRD-PARTY-LICENSES --output THIRD-PARTY-LICENSES
+```
+
+`--previous` carries over license texts that were filled in by hand because
+the published crate ships none: `hex-slice` (its repository is gone, so the
+text is the standard MIT license with the author from its `Cargo.toml`),
+`jni`, `jni-macros`, `jni-sys-macros`, `mp4ra-rust`, `ndk-context`, `r-efi`
+(its `AUTHORS` file), `retina` and `valuable`, each from upstream at the
+matching release tag. If the output contains `NOT FOUND` for another crate,
+fill it in the same way. CI rejects the file if it has a `NOT FOUND` entry or
+is missing a dependency.
+
 ## Release process
 
-`retina-record` is a binary that is distributed through crates.io, so users
-install it with `cargo install retina-record --locked`. The committed
-`Cargo.lock` is published with the crate and is what `--locked` builds with.
+Releases are automated with [release-plz](https://release-plz.dev) and
+[cargo-dist](https://axodotdev.github.io/cargo-dist/):
 
-Pushing a releasable commit to `main` creates or updates a release PR. Merging
-that PR publishes the crate to crates.io, creates a `vX.Y.Z` tag, and creates a
-GitHub release. Do not edit the package version or released changelog entries
-by hand.
+1. Every push of a releasable commit to `main` makes release-plz open (or
+   update) a release PR that bumps the version and updates `CHANGELOG.md` from
+   the Conventional Commits since the last release. Do not edit the package
+   version or released changelog entries by hand.
+2. Merging that PR makes release-plz publish the crate to crates.io and push
+   a `vX.Y.Z` tag.
+3. The release-plz workflow then dispatches the cargo-dist workflow
+   (`.github/workflows/release.yml`) for that tag. It builds the binaries for
+   Linux, macOS and Windows and creates the GitHub release with them and the
+   installer scripts attached. To redo a release's binaries, run that
+   workflow by hand from the Actions tab with the tag as input.
 
-Configure crate `retina-record` on crates.io with a trusted publisher for
-repository `strawlab/retina-record`, workflow `release-plz.yml`, and environment
-`release`. Restrict the GitHub `release` environment to the `main` branch. In
-the repository's Actions settings, allow GitHub Actions to create pull requests.
-A repository secret named `RELEASE_PLZ_TOKEN` is optional; configure it as a
-fine-grained GitHub token with Contents and Pull requests write access if CI
-should run automatically on the release PR. Without it, the workflow falls back
-to `GITHUB_TOKEN`.
+`release.yml` is generated: after changing `dist-workspace.toml` or upgrading
+cargo-dist, run `dist generate` instead of editing it by hand.
+
+The crate is published together with the committed `Cargo.lock`, which is
+what `cargo install retina-record --locked` builds with.
+
+One-time setup:
+
+- On crates.io, configure crate `retina-record` with a trusted publisher for
+  repository `strawlab/retina-record`, workflow `release-plz.yml`, and
+  environment `release`.
+- On GitHub, create the `release` environment and restrict it to the `main`
+  branch, and in the repository's Actions settings allow GitHub Actions to
+  create pull requests.
+- Optionally, add a repository secret `RELEASE_PLZ_TOKEN`, a fine-grained
+  token with Contents and Pull requests write access, so that CI also runs on
+  the release PR. Without it, the workflow falls back to `GITHUB_TOKEN`.

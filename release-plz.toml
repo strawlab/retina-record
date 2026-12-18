@@ -1,9 +1,11 @@
 # release-plz configuration — https://release-plz.dev/docs/config
 #
-# retina-record is a binary crate that is distributed through crates.io
-# (`cargo install retina-record`). release-plz opens a release PR, and once
-# it is merged publishes the crate, pushes the vX.Y.Z tag and creates the
-# GitHub release with the changelog section as its notes.
+# retina-record is a binary crate, distributed both through crates.io
+# (`cargo install retina-record`) and as prebuilt binaries. release-plz opens
+# a release PR, and once it is merged publishes the crate and pushes the
+# vX.Y.Z tag. Building the binaries and creating the GitHub release is
+# delegated to cargo-dist, whose workflow (release.yml) the release-plz
+# workflow dispatches for that tag.
 
 [workspace]
 # Publish only after the release PR is merged, not after every push to main.
@@ -13,6 +15,9 @@ pr_name = "chore(release): release {{ package }} {{ version }}"
 release_commits = '(?m)^(feat|fix|perf|refactor|docs|chore\(deps\))[(:!]|^BREAKING[ -]CHANGE:'
 # cargo-semver-checks only applies to library APIs.
 semver_check = false
+# cargo-dist creates the GitHub release with the built binaries attached, so
+# release-plz must not also create one.
+git_release_enable = false
 
 [changelog]
 header = """# Changelog
