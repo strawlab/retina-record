@@ -582,8 +582,9 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                             buf.put_u32(0); // version
                             buf.put_u32(1); // entry_count
                             buf.extend_from_slice(
-                                parameters
-                                    .sample_entry()
+                                &parameters
+                                    .mp4_sample_entry()
+                                    .build()
                                     .expect("all added streams have sample entries"),
                             );
                         });
@@ -675,7 +676,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                 let json_buf = serde_json::to_vec(&FrameInfo::new(frame.timestamp())).unwrap();
                 let rbsp_buf = udu_to_rbsp(FrameInfo::uuid(), &json_buf);
                 // Because RBSP is JSON and header, emulation protection is not
-                // needed because there are no consequtive null bytes. Thus, the
+                // needed because there are no consecutive null bytes. Thus, the
                 // RBSP is the EBSP for this case.
                 let ebsp_buf = rbsp_buf;
                 buf_to_avcc(&ebsp_buf)
@@ -798,7 +799,7 @@ async fn copy<'a>(
     loop {
         tokio::select! {
             pkt = session.next() => {
-                match pkt.ok_or_else(|| anyhow!("EOF"))?? {
+                match pkt.ok_or_else(|| anyhow!("RTSP session demuxer received end of stream"))?? {
                     CodecItem::VideoFrame(f) => {
                         let stream = &session.streams()[f.stream_id()];
                         let start_ctx = *f.start_ctx();
@@ -898,12 +899,12 @@ fn buf_to_avcc(nal: &[u8]) -> Vec<u8> {
 ///
 /// If the reverse lookup fails, convert the IP adress to a string.
 async fn reverse_lookup(ip: std::net::IpAddr) -> anyhow::Result<String> {
-    let resolver = hickory_resolver::TokioAsyncResolver::tokio_from_system_conf()?;
+    let resolver = hickory_resolver::TokioResolver::builder_tokio()?.build()?;
     let response = resolver.reverse_lookup(ip).await;
     match response {
         Ok(r) => {
-            let record = r.as_lookup().record_iter().next().unwrap();
-            let fullname = record.name().to_utf8();
+            let record = r.answers().first().unwrap();
+            let fullname = record.name.to_utf8();
             if !fullname.ends_with(".in-addr.arpa.") {
                 let firstname = fullname.split(".").next().unwrap();
                 return Ok(firstname.to_string());
@@ -1037,7 +1038,7 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
             .find_map(|(i, s)| match s.parameters() {
                 // Only consider audio streams that can produce a .mp4 sample
                 // entry.
-                Some(retina::codec::ParametersRef::Audio(a)) if a.sample_entry().is_some() => {
+                Some(retina::codec::ParametersRef::Audio(a)) if a.rfc6381_codec().is_some() => {
                     tracing::info!("Using {} audio stream (rfc 6381 codec {})", s.encoding_name(), a.rfc6381_codec().unwrap());
                     Some((i, Box::new(a.clone())))
                 }
