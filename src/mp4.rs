@@ -903,10 +903,17 @@ async fn reverse_lookup(ip: std::net::IpAddr) -> anyhow::Result<String> {
     let response = resolver.reverse_lookup(ip).await;
     match response {
         Ok(r) => {
-            let record = r.answers().first().unwrap();
-            let fullname = record.name.to_utf8();
-            if !fullname.ends_with(".in-addr.arpa.") {
-                let firstname = fullname.split(".").next().unwrap();
+            // The answer's owner name is the `in-addr.arpa`/`ip6.arpa` name
+            // that was queried; the host name is the target of the PTR record.
+            let host = r.answers().iter().find_map(|record| match &record.data {
+                hickory_resolver::proto::rr::RData::PTR(ptr) => Some(ptr.0.to_utf8()),
+                _ => None,
+            });
+            if let Some(firstname) = host
+                .as_deref()
+                .and_then(|h| h.split('.').next())
+                .filter(|n| !n.is_empty())
+            {
                 return Ok(firstname.to_string());
             }
         }
@@ -1082,4 +1089,14 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
         tracing::error!("TEARDOWN failed: {}", e);
     }
     result
+}
+
+#[cfg(test)]
+mod dns_test {
+    #[tokio::test]
+    #[ignore = "needs network access"]
+    async fn reverse_lookup_uses_ptr_target() {
+        let name = super::reverse_lookup("8.8.8.8".parse().unwrap()).await.unwrap();
+        assert_eq!(name, "dns");
+    }
 }
