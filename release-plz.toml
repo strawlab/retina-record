@@ -1,0 +1,60 @@
+# release-plz configuration — https://release-plz.dev/docs/config
+#
+# retina-record is a binary crate that is distributed through crates.io
+# (`cargo install retina-record`). release-plz opens a release PR, and once
+# it is merged publishes the crate, pushes the vX.Y.Z tag and creates the
+# GitHub release with the changelog section as its notes.
+
+[workspace]
+# Publish only after the release PR is merged, not after every push to main.
+release_always = false
+repo_url = "https://github.com/strawlab/retina-record"
+pr_name = "chore(release): release {{ package }} {{ version }}"
+release_commits = '(?m)^(feat|fix|perf|refactor|docs|chore\(deps\))[(:!]|^BREAKING[ -]CHANGE:'
+# cargo-semver-checks only applies to library APIs.
+semver_check = false
+
+[changelog]
+header = """# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The command-line interface and the files written are what is versioned.
+
+"""
+body = """
+## [{{ version }}]{%- if release_link %}({{ release_link }}){% endif %} - {{ timestamp | date(format="%Y-%m-%d") }}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group }}
+{% for commit in commits %}
+{%- if commit.scope -%}
+- *({{ commit.scope }})* {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}{%- if commit.links %} ({% for link in commit.links %}[{{ link.text }}]({{ link.href }}){% if not loop.last %}, {% endif %}{% endfor %}){% endif %}
+{% else -%}
+- {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}
+{% endif -%}
+{% endfor -%}
+{% endfor %}
+"""
+trim = true
+protect_breaking_commits = true
+sort_commits = "oldest"
+commit_preprocessors = [
+    { pattern = ' \((Claude|Codex) [^)]*\)', replace = "" },
+    { pattern = '\(#([0-9]+)\)', replace = '([#${1}](https://github.com/strawlab/retina-record/pull/${1}))' },
+]
+commit_parsers = [
+    # Commits from before the switch to Conventional Commits (after 0.2.2).
+    { message = "^better error message", group = "Changed" },
+    { message = "^fix for breaking change in retina 0.4.9", group = "Fixed" },
+    { message = "^(fix typo in comment|update Cargo.lock|README: fix CI badge URL|docs: note the u32::MAX scaling nit)", skip = true },
+    { message = "^feat", group = "Added" },
+    { message = "^fix", group = "Fixed" },
+    { message = "^perf", group = "Performance" },
+    { message = "^refactor", group = "Changed" },
+    { message = "^docs?", group = "Documentation" },
+    { message = '^chore\(deps\)', group = "Dependencies" },
+    { message = "^(build|ci|chore|style|test)", skip = true },
+    { message = ".*", group = "Other" },
+]
