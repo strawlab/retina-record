@@ -2,7 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/retina-record)](https://crates.io/crates/retina-record)
 [![Crate License](https://img.shields.io/crates/l/retina-record.svg)](https://crates.io/crates/retina-record)
-[![Rust](https://github.com/strawlab/retina-record/actions/workflows/rust.yml/badge.svg)](https://github.com/strawlab/retina-record/actions)
+[![CI](https://github.com/strawlab/retina-record/actions/workflows/ci.yml/badge.svg)](https://github.com/strawlab/retina-record/actions/workflows/ci.yml)
 
 Command-line application to record MP4 video from RTSP cameras.
 
