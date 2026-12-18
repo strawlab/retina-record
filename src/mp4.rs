@@ -106,6 +106,23 @@ mod tests {
     }
 
     #[test]
+    fn sei_payload_size() {
+        // (payload length after the 16-byte uuid, expected payloadSize bytes)
+        for (len, expected) in [
+            (0, &[16][..]),
+            (238, &[254]),
+            (239, &[255, 0]),
+            (240, &[255, 1]),
+            (494, &[255, 255, 0]),
+        ] {
+            let rbsp = udu_to_rbsp(b"0123456789abcdef", &vec![b'x'; len]);
+            assert_eq!(&rbsp[..2], &[0x06, 0x05]);
+            assert_eq!(&rbsp[2..2 + expected.len()], expected, "len {len}");
+            assert_eq!(rbsp.len(), 2 + expected.len() + 16 + len + 1);
+        }
+    }
+
+    #[test]
     fn test_ntp_decode() {
         let orig: chrono::DateTime<chrono::Utc> = ORIG_STR.parse().unwrap();
         assert_eq!(
@@ -200,8 +217,10 @@ impl FrameInfo {
 
 fn udu_to_rbsp(uuid: &[u8; 16], buf: &[u8]) -> Vec<u8> {
     let size = uuid.len() + buf.len();
-    let n255s = size / 256;
-    let rem: u8 = (size % 256) as u8;
+    // H.264 7.3.2.3.1: one 0xFF byte per full 255 of payloadSize, then the
+    // remainder as the final byte.
+    let n255s = size / 255;
+    let rem = u8::try_from(size % 255).expect("a remainder modulo 255 fits in u8");
 
     let size_buf = {
         let mut size_buf = vec![0xff; n255s + 1];
