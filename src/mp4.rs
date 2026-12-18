@@ -899,12 +899,12 @@ fn buf_to_avcc(nal: &[u8]) -> Vec<u8> {
 ///
 /// If the reverse lookup fails, convert the IP adress to a string.
 async fn reverse_lookup(ip: std::net::IpAddr) -> anyhow::Result<String> {
-    let resolver = hickory_resolver::TokioAsyncResolver::tokio_from_system_conf()?;
+    let resolver = hickory_resolver::TokioResolver::builder_tokio()?.build()?;
     let response = resolver.reverse_lookup(ip).await;
     match response {
         Ok(r) => {
-            let record = r.as_lookup().record_iter().next().unwrap();
-            let fullname = record.name().to_utf8();
+            let record = r.answers().first().unwrap();
+            let fullname = record.name.to_utf8();
             if !fullname.ends_with(".in-addr.arpa.") {
                 let firstname = fullname.split(".").next().unwrap();
                 return Ok(firstname.to_string());
