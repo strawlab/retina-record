@@ -59,7 +59,7 @@ pub(crate) struct Opts {
 
     /// Start time
     #[arg(long)]
-    start: Option<chrono::NaiveTime>,
+    start: Option<jiff::civil::Time>,
 
     /// Duration after which to exit automatically, in seconds.
     #[arg(long, name = "secs")]
@@ -80,13 +80,15 @@ pub(crate) struct Opts {
 ///
 /// The seconds wrap modulo 2^32, as NTP timestamps do at the end of each NTP
 /// era (the first ends in 2036).
-fn chrono_to_ntp(orig: chrono::DateTime<chrono::Utc>) -> retina::NtpTimestamp {
+fn to_ntp(orig: jiff::Timestamp) -> retina::NtpTimestamp {
     /// Seconds from the NTP epoch (1900-01-01) to the Unix epoch.
-    const NTP_UNIX_OFFSET_SECS: i64 = 2_208_988_800;
-    let secs = (orig.timestamp() + NTP_UNIX_OFFSET_SECS).rem_euclid(1 << 32);
-    let secs = u64::try_from(secs).expect("rem_euclid is non-negative");
+    const NTP_UNIX_OFFSET_SECS: i128 = 2_208_988_800;
+    let unix_nanos = orig.as_nanosecond();
+    let secs = (unix_nanos.div_euclid(1_000_000_000) + NTP_UNIX_OFFSET_SECS).rem_euclid(1 << 32);
+    let secs = u64::try_from(secs).expect("a value modulo 2^32 fits in u64");
     // The NTP fraction is in units of 2^-32 seconds; round to nearest.
-    let nanos = u64::from(orig.timestamp_subsec_nanos());
+    let nanos = u64::try_from(unix_nanos.rem_euclid(1_000_000_000))
+        .expect("a value modulo 10^9 fits in u64");
     let frac = ((nanos << 32) + 500_000_000) / 1_000_000_000;
     retina::NtpTimestamp((secs << 32) + frac)
 }
@@ -98,18 +100,18 @@ mod tests {
 
     #[test]
     fn test_ntp_roundtrip() {
-        let orig: chrono::DateTime<chrono::Utc> = ORIG_STR.parse().unwrap();
-        let ntp_timestamp = chrono_to_ntp(orig);
+        let orig: jiff::Timestamp = ORIG_STR.parse().unwrap();
+        let ntp_timestamp = to_ntp(orig);
         let display = format!("{ntp_timestamp}");
-        let parsed: chrono::DateTime<chrono::Utc> = display.parse().unwrap();
+        let parsed: jiff::Timestamp = display.parse().unwrap();
         assert_eq!(orig, parsed);
     }
 
     #[test]
     fn ntp_era_rollover() {
         // NTP era 1 starts at 2036-02-07T06:28:16Z; the seconds wrap to 0.
-        let orig: chrono::DateTime<chrono::Utc> = "2036-02-07T06:28:16.5Z".parse().unwrap();
-        assert_eq!(chrono_to_ntp(orig), retina::NtpTimestamp(1 << 31));
+        let orig: jiff::Timestamp = "2036-02-07T06:28:16.5Z".parse().unwrap();
+        assert_eq!(to_ntp(orig), retina::NtpTimestamp(1 << 31));
     }
 
     #[test]
@@ -131,9 +133,9 @@ mod tests {
 
     #[test]
     fn test_ntp_decode() {
-        let orig: chrono::DateTime<chrono::Utc> = ORIG_STR.parse().unwrap();
+        let orig: jiff::Timestamp = ORIG_STR.parse().unwrap();
         assert_eq!(
-            chrono_to_ntp(orig),
+            to_ntp(orig),
             retina::NtpTimestamp(16_824_201_542_114_736_079)
         );
     }
@@ -199,7 +201,7 @@ impl SenderReportInfo {
         b"strawlab.org/o8B"
     }
     fn from_sender_report(orig: &retina::rtcp::SenderReportRef<'_>) -> Self {
-        let recv = chrono_to_ntp(chrono::Utc::now()).0;
+        let recv = to_ntp(jiff::Timestamp::now()).0;
         let ntp = orig.ntp_timestamp().0;
         let rtp = orig.rtp_timestamp();
         Self { recv, ntp, rtp }
@@ -220,7 +222,7 @@ impl FrameInfo {
         b"strawlab.org/89H"
     }
     fn new(timestamp: retina::Timestamp) -> Self {
-        let recv = chrono_to_ntp(chrono::Utc::now()).0;
+        let recv = to_ntp(jiff::Timestamp::now()).0;
         // The RTP timestamp on the wire is the low 32 bits of retina's
         // extended timestamp.
         let rtp = u32::try_from(timestamp.timestamp().rem_euclid(1 << 32))
@@ -997,18 +999,17 @@ pub(crate) async fn run(opts: Opts) -> Result<(), Error> {
         warn!("Using --transport=udp without strongly recommended --allow-loss!");
     }
 
-    let (start, wait_dur) = if let Some(start) = &opts.start {
-        let now = chrono::Local::now();
-        let dt = chrono::NaiveDateTime::new(now.date_naive(), *start);
-        let start = dt
-            .and_local_timezone(chrono::Local)
-            .single()
-            .ok_or_else(|| anyhow!("Start time {dt} is ambiguous or skipped in local time"))?;
-        let wait_dur = start - now;
-        (start, wait_dur)
+    let now = jiff::ZonedDateTime::now();
+    let start = if let Some(start) = opts.start {
+        let dt = now.date().to_datetime(start);
+        now.time_zone()
+            .to_ambiguous_zoned_datetime(dt)
+            .unambiguous()
+            .with_context(|| format!("Start time {dt} is ambiguous or skipped in local time"))?
     } else {
-        (chrono::Local::now(), chrono::TimeDelta::microseconds(0))
+        now.clone()
     };
+    let wait_dur = now.duration_until(&start);
 
     let out_path = if let Some(fname) = &opts.out {
         fname.clone()
@@ -1017,21 +1018,21 @@ pub(crate) async fn run(opts: Opts) -> Result<(), Error> {
         tracing::info!("No MP4 output name given. Discovered camera name: \"{cam_name}\".");
         PathBuf::from(format!(
             "movie{}_{cam_name}.mp4",
-            start.format("%Y%m%d_%H%M%S"),
+            start.strftime("%Y%m%d_%H%M%S"),
         ))
     };
     tracing::info!("Will save MP4 file to: \"{}\"", out_path.display());
 
-    if wait_dur.num_milliseconds() < 0 {
+    if wait_dur.is_negative() {
         anyhow::bail!("Start time already passed.");
     }
-    if wait_dur.num_milliseconds() > 0 {
+    if wait_dur.is_positive() {
         info!(
             "Start time specified as {start}. Waiting {} seconds.",
-            wait_dur.num_seconds()
+            wait_dur.as_secs()
         );
         loop {
-            if chrono::Local::now() >= start {
+            if jiff::Timestamp::now() >= start.timestamp() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
