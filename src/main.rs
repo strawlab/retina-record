@@ -45,7 +45,7 @@ fn creds(
 
 #[tokio::main]
 async fn main() -> Result<(), Error> {
-    logging::initiate_logging::<&str>(None, false).unwrap();
+    let _guard = logging::initiate_logging(None, false).map_err(|e| anyhow::anyhow!(e))?;
     let opts = mp4::Opts::parse();
     mp4::run(opts).await
 }

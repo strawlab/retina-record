@@ -5,13 +5,13 @@ impl Drop for Guard {
 }
 
 /// Start logging to file and console, both optional.
-pub(crate) fn initiate_logging<P: AsRef<std::path::Path>>(
-    path: Option<P>,
+pub(crate) fn initiate_logging(
+    path: Option<&std::path::Path>,
     disable_console: bool,
 ) -> Result<impl Drop, Box<dyn std::error::Error + Send + Sync + 'static>> {
     use tracing_subscriber::{fmt, layer::SubscriberExt};
 
-    let file_layer = if let Some(path) = &path {
+    let file_layer = if let Some(path) = path {
         let file = std::fs::File::create(path)?;
         let file_writer = std::sync::Mutex::new(file);
         Some(
@@ -45,16 +45,13 @@ pub(crate) fn initiate_logging<P: AsRef<std::path::Path>>(
     tracing::subscriber::set_global_default(collector)?;
 
     let log_var = if let Ok(var) = std::env::var("RUST_LOG") {
-        format!(" with RUST_LOG=\"{}\".", var)
+        format!(" with RUST_LOG=\"{var}\".")
     } else {
         ".".to_string()
     };
 
-    if let Some(path) = &path {
-        tracing::debug!(
-            "Logging initiated to file \"{}\"{log_var}",
-            path.as_ref().display(),
-        );
+    if let Some(path) = path {
+        tracing::debug!("Logging initiated to file \"{}\"{log_var}", path.display(),);
     }
 
     if !disable_console {
