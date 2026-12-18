@@ -20,7 +20,11 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 #[derive(Debug, Parser)]
-pub struct Opts {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent command-line flag"
+)]
+pub(crate) struct Opts {
     #[command(flatten)]
     src: super::Source,
 
@@ -65,30 +69,26 @@ pub struct Opts {
     ///
     /// Note: `--allow-loss` is strongly recommended with `udp`.
     #[arg(default_value_t, long)]
-    transport: retina::client::Transport,
+    transport: Transport,
 
     /// Path to `.mp4` file to write. If not specified, a filename will be
     /// automatically generated.
     out: Option<PathBuf>,
 }
 
-fn chrono_to_ntp<TZ>(
-    orig: chrono::DateTime<TZ>,
-) -> Result<retina::NtpTimestamp, std::num::TryFromIntError>
-where
-    TZ: chrono::TimeZone,
-{
-    let epoch: chrono::DateTime<chrono::Utc> = "1900-01-01 00:00:00Z".parse().unwrap();
-    let elapsed: chrono::TimeDelta = orig.to_utc() - epoch;
-    let sec_since_epoch: u32 = elapsed.num_seconds().try_into()?;
-    let nanos = elapsed.subsec_nanos();
-    let frac = nanos as f64 / 1e9;
-    // Strictly, the NTP fraction is in units of 2^-32 seconds, so this should
-    // scale by 2^32 rather than u32::MAX. The difference is under 0.25 ns, far
-    // below the precision of the clocks involved, so it is left as is.
-    let frac_int = (frac * f64::from(u32::MAX)).round() as u32;
-    let val = (u64::from(sec_since_epoch) << 32) + u64::from(frac_int);
-    Ok(retina::NtpTimestamp(val))
+/// Converts a UTC time to a 64-bit NTP timestamp.
+///
+/// The seconds wrap modulo 2^32, as NTP timestamps do at the end of each NTP
+/// era (the first ends in 2036).
+fn chrono_to_ntp(orig: chrono::DateTime<chrono::Utc>) -> retina::NtpTimestamp {
+    /// Seconds from the NTP epoch (1900-01-01) to the Unix epoch.
+    const NTP_UNIX_OFFSET_SECS: i64 = 2_208_988_800;
+    let secs = (orig.timestamp() + NTP_UNIX_OFFSET_SECS).rem_euclid(1 << 32);
+    let secs = u64::try_from(secs).expect("rem_euclid is non-negative");
+    // The NTP fraction is in units of 2^-32 seconds; round to nearest.
+    let nanos = u64::from(orig.timestamp_subsec_nanos());
+    let frac = ((nanos << 32) + 500_000_000) / 1_000_000_000;
+    retina::NtpTimestamp((secs << 32) + frac)
 }
 
 #[cfg(test)]
@@ -99,10 +99,17 @@ mod tests {
     #[test]
     fn test_ntp_roundtrip() {
         let orig: chrono::DateTime<chrono::Utc> = ORIG_STR.parse().unwrap();
-        let ntp_timestamp = chrono_to_ntp(orig).unwrap();
+        let ntp_timestamp = chrono_to_ntp(orig);
         let display = format!("{ntp_timestamp}");
         let parsed: chrono::DateTime<chrono::Utc> = display.parse().unwrap();
         assert_eq!(orig, parsed);
+    }
+
+    #[test]
+    fn ntp_era_rollover() {
+        // NTP era 1 starts at 2036-02-07T06:28:16Z; the seconds wrap to 0.
+        let orig: chrono::DateTime<chrono::Utc> = "2036-02-07T06:28:16.5Z".parse().unwrap();
+        assert_eq!(chrono_to_ntp(orig), retina::NtpTimestamp(1 << 31));
     }
 
     #[test]
@@ -126,8 +133,8 @@ mod tests {
     fn test_ntp_decode() {
         let orig: chrono::DateTime<chrono::Utc> = ORIG_STR.parse().unwrap();
         assert_eq!(
-            chrono_to_ntp(orig).unwrap(),
-            retina::NtpTimestamp(16824201542114736079)
+            chrono_to_ntp(orig),
+            retina::NtpTimestamp(16_824_201_542_114_736_079)
         );
     }
 }
@@ -135,15 +142,19 @@ mod tests {
 /// Writes a box length for everything appended in the supplied scope.
 macro_rules! write_box {
     ($buf:expr, $fourcc:expr, $b:block) => {{
-        let _: &mut BytesMut = $buf; // type-check.
-        let pos_start = ($buf as &BytesMut).len();
+        let pos_start = {
+            let b: &mut BytesMut = $buf; // type-check.
+            b.len()
+        };
         let fourcc: &[u8; 4] = $fourcc;
         $buf.extend_from_slice(&[0, 0, 0, 0, fourcc[0], fourcc[1], fourcc[2], fourcc[3]]);
         let r = {
             $b;
         };
-        let pos_end = ($buf as &BytesMut).len();
-        let len = pos_end.checked_sub(pos_start).unwrap();
+        let pos_end = $buf.len();
+        let len = pos_end
+            .checked_sub(pos_start)
+            .expect("a box only grows while it is written");
         $buf[pos_start..pos_start + 4].copy_from_slice(&u32::try_from(len)?.to_be_bytes()[..]);
         r
     }};
@@ -151,7 +162,7 @@ macro_rules! write_box {
 
 /// Writes `.mp4` data to a sink.
 /// See module-level documentation for details.
-pub struct Mp4Writer<W: AsyncWrite + AsyncSeek + Send + Unpin> {
+pub(crate) struct Mp4Writer<W: AsyncWrite + AsyncSeek + Send + Unpin> {
     mdat_start: u64,
     mdat_pos: u64,
     video_params: Vec<VideoParameters>,
@@ -187,8 +198,8 @@ impl SenderReportInfo {
     const fn uuid() -> &'static [u8; 16] {
         b"strawlab.org/o8B"
     }
-    fn from_sender_report(orig: retina::rtcp::SenderReportRef<'_>) -> Self {
-        let recv = chrono_to_ntp(chrono::Utc::now()).unwrap().0;
+    fn from_sender_report(orig: &retina::rtcp::SenderReportRef<'_>) -> Self {
+        let recv = chrono_to_ntp(chrono::Utc::now()).0;
         let ntp = orig.ntp_timestamp().0;
         let rtp = orig.rtp_timestamp();
         Self { recv, ntp, rtp }
@@ -209,8 +220,11 @@ impl FrameInfo {
         b"strawlab.org/89H"
     }
     fn new(timestamp: retina::Timestamp) -> Self {
-        let recv = chrono_to_ntp(chrono::Utc::now()).unwrap().0;
-        let rtp = timestamp.timestamp() as u32;
+        let recv = chrono_to_ntp(chrono::Utc::now()).0;
+        // The RTP timestamp on the wire is the low 32 bits of retina's
+        // extended timestamp.
+        let rtp = u32::try_from(timestamp.timestamp().rem_euclid(1 << 32))
+            .expect("a value modulo 2^32 fits in u32");
         Self { recv, rtp }
     }
 }
@@ -276,7 +290,7 @@ impl TrakTracker {
         allow_loss: bool,
     ) -> Result<(), Error> {
         if self.samples > 0 && loss > 0 && !allow_loss {
-            bail!("Lost {} RTP packets mid-stream", loss);
+            bail!("Lost {loss} RTP packets mid-stream");
         }
         if self.samples > 0 && loss > 0 {
             warn!("Lost {} RTP packets mid-stream", loss);
@@ -295,8 +309,12 @@ impl TrakTracker {
         self.sizes.push(size);
         self.next_pos = Some(byte_pos + u64::from(size));
         if let Some(last_pts) = self.last_pts.replace(timestamp.timestamp()) {
-            let duration = timestamp.timestamp().checked_sub(last_pts).unwrap();
-            self.tot_duration += u64::try_from(duration).unwrap();
+            let duration = timestamp
+                .timestamp()
+                .checked_sub(last_pts)
+                .ok_or_else(|| anyhow!("timestamp overflow"))?;
+            self.tot_duration += u64::try_from(duration)
+                .with_context(|| format!("timestamp went backwards by {}", -duration))?;
             let duration = u32::try_from(duration)?;
             match self.durations.last_mut() {
                 Some((s, d)) if *d == duration => *s += 1,
@@ -368,7 +386,7 @@ impl TrakTracker {
 }
 
 impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
-    pub async fn new(
+    pub(crate) async fn new(
         audio_params: Option<Box<AudioParameters>>,
         allow_loss: bool,
         save_timing_info: bool,
@@ -399,13 +417,13 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
             audio_trak: TrakTracker::default(),
             video_sync_sample_nums: Vec::new(),
             save_timing_info,
-            sender_report: Default::default(),
+            sender_report: None,
             mdat_start,
             mdat_pos: mdat_start,
         })
     }
 
-    pub async fn finish(mut self) -> Result<(), Error> {
+    pub(crate) async fn finish(mut self) -> Result<(), Error> {
         self.video_trak.finish();
         self.audio_trak.finish();
         let mut buf = BytesMut::with_capacity(
@@ -420,11 +438,11 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                 buf.put_u64(0); // modification_time
                 buf.put_u32(90000); // timescale
                 buf.put_u64(self.video_trak.tot_duration);
-                buf.put_u32(0x00010000); // rate
+                buf.put_u32(0x0001_0000); // rate
                 buf.put_u16(0x0100); // volume
                 buf.put_u16(0); // reserved
                 buf.put_u64(0); // reserved
-                for v in &[0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000] {
+                for v in &[0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
                     buf.put_u32(*v); // matrix
                 }
                 for _ in 0..6 {
@@ -435,8 +453,10 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
             if self.video_trak.samples > 0 {
                 self.write_video_trak(&mut buf)?;
             }
-            if self.audio_trak.samples > 0 {
-                self.write_audio_trak(&mut buf, self.audio_params.as_ref().unwrap())?;
+            if self.audio_trak.samples > 0
+                && let Some(audio_params) = &self.audio_params
+            {
+                self.write_audio_trak(&mut buf, audio_params)?;
             }
         });
         self.inner.write_all(&buf).await?;
@@ -463,7 +483,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                 buf.put_u16(0); // alternate_group
                 buf.put_u16(0); // volume
                 buf.put_u16(0); // reserved
-                for v in &[0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000] {
+                for v in &[0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
                     buf.put_u32(*v); // matrix
                 }
                 let dims = self.video_params.iter().fold((0, 0), |prev_dims, p| {
@@ -485,7 +505,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                     buf.put_u64(0); // modification_time
                     buf.put_u32(90000); // timebase
                     buf.put_u64(self.video_trak.tot_duration);
-                    buf.put_u32(0x55c40000); // language=und + pre-defined
+                    buf.put_u32(0x55c4_0000); // language=und + pre-defined
                 });
                 write_box!(buf, b"hdlr", {
                     buf.extend_from_slice(&[
@@ -517,7 +537,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                             buf.put_u32(0); // version
                             buf.put_u32(u32::try_from(self.video_params.len())?); // entry_count
                             for p in &self.video_params {
-                                self.write_video_sample_entry(buf, p)?;
+                                Self::write_video_sample_entry(buf, p)?;
                             }
                         });
                         self.video_trak.write_common_stbl_parts(buf)?;
@@ -553,7 +573,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                 buf.put_u16(0); // alternate_group
                 buf.put_u16(0); // volume
                 buf.put_u16(0); // reserved
-                for v in &[0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000] {
+                for v in &[0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
                     buf.put_u32(*v); // matrix
                 }
                 buf.put_u32(0); // width
@@ -566,7 +586,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                     buf.put_u64(0); // modification_time
                     buf.put_u32(parameters.clock_rate());
                     buf.put_u64(self.audio_trak.tot_duration);
-                    buf.put_u32(0x55c40000); // language=und + pre-defined
+                    buf.put_u32(0x55c4_0000); // language=und + pre-defined
                 });
                 write_box!(buf, b"hdlr", {
                     buf.extend_from_slice(&[
@@ -636,7 +656,6 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
     }
 
     fn write_video_sample_entry(
-        &self,
         buf: &mut BytesMut,
         parameters: &VideoParameters,
     ) -> Result<(), Error> {
@@ -669,10 +688,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
         Ok(())
     }
 
-    fn enqueue_sender_report(
-        &mut self,
-        sr: retina::rtcp::SenderReportRef<'_>,
-    ) -> Result<(), Error> {
+    fn enqueue_sender_report(&mut self, sr: &retina::rtcp::SenderReportRef<'_>) {
         let sri = SenderReportInfo::from_sender_report(sr);
 
         if let Some(old_sri) = self.sender_report.replace(sri.clone()) {
@@ -681,7 +697,6 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
             video frame. Old {old_sri:?}, new {sri:?}"
             );
         }
-        Ok(())
     }
 
     async fn video(
@@ -692,30 +707,30 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
         let timing_info_buf = if self.save_timing_info {
             // For every frame, we write additional timing information.
             let mut buf = {
-                let json_buf = serde_json::to_vec(&FrameInfo::new(frame.timestamp())).unwrap();
+                let json_buf = serde_json::to_vec(&FrameInfo::new(frame.timestamp()))?;
                 let rbsp_buf = udu_to_rbsp(FrameInfo::uuid(), &json_buf);
                 // Because RBSP is JSON and header, emulation protection is not
                 // needed because there are no consecutive null bytes. Thus, the
                 // RBSP is the EBSP for this case.
                 let ebsp_buf = rbsp_buf;
-                buf_to_avcc(&ebsp_buf)
+                buf_to_avcc(&ebsp_buf)?
             };
 
             // When we have recieved a service report, write that information, too.
             if let Some(sr) = self.sender_report.take() {
-                let json_buf = serde_json::to_vec(&sr).unwrap();
+                let json_buf = serde_json::to_vec(&sr)?;
                 let rbsp_buf = udu_to_rbsp(SenderReportInfo::uuid(), &json_buf);
                 // Because RBSP is JSON and header, emulation protection is not
                 // needed because there are no consequtive null bytes. Thus, the
                 // RBSP is the EBSP for this case.
                 let ebsp_buf = rbsp_buf;
-                let head = buf_to_avcc(&ebsp_buf);
+                let head = buf_to_avcc(&ebsp_buf)?;
 
                 // Make the service report buffer come first as we received it
                 // first. Then extend the buffer with the frame info.
                 let tail = std::mem::replace(&mut buf, head);
                 buf.extend(tail);
-            };
+            }
             buf
         } else {
             vec![]
@@ -833,18 +848,18 @@ async fn copy<'a>(
                     CodecItem::Rtcp(rtcp) => {
                         if let (Some(t), Some(Ok(Some(sr)))) = (rtcp.rtp_timestamp(), rtcp.pkts().next().map(retina::rtcp::PacketRef::as_sender_report)) {
                             tracing::debug!("{}: SR ts={}", t, sr.ntp_timestamp());
-                            mp4.enqueue_sender_report(sr)?;
+                            mp4.enqueue_sender_report(&sr);
                         }
                     },
-                    _ => continue,
-                };
+                    _ => {},
+                }
             },
             _ = &mut stop_signal => {
                 info!("Stopping due to signal");
                 break;
             },
-            _ = &mut sleep => {
-                info!("Stopping after {} seconds", opts.duration.unwrap());
+            () = &mut sleep => {
+                info!("Stopping after {} seconds", opts.duration.unwrap_or_default());
                 break;
             },
         }
@@ -860,23 +875,24 @@ async fn write_mp4(
     audio_params: Option<Box<AudioParameters>>,
     stop_signal: Pin<Box<dyn Future<Output = Result<(), std::io::Error>>>>,
 ) -> Result<(), Error> {
+    // Append into a filename suffixed with ".partial", then try to either rename it into
+    // place if it's complete or delete it otherwise.
+    const PARTIAL_SUFFIX: &str = ".partial";
+
     let mut session = session
         .play(
             retina::client::PlayOptions::default()
                 .initial_timestamp(opts.initial_timestamp)
-                .enforce_timestamps_with_max_jump_secs(NonZeroU32::new(10).unwrap())
+                .enforce_timestamps_with_max_jump_secs(NonZeroU32::new(10).expect("10 is nonzero"))
                 .unknown_rtcp_ssrc(opts.unknown_rtcp_ssrc),
         )
         .await?
         .demuxed()?;
 
-    // Append into a filename suffixed with ".partial", then try to either rename it into
-    // place if it's complete or delete it otherwise.
-    const PARTIAL_SUFFIX: &str = ".partial";
     let mut tmp_filename = out_path.as_os_str().to_owned();
     tmp_filename.push(PARTIAL_SUFFIX); // OsString::push doesn't put in a '/', unlike PathBuf::.
     let tmp_filename: PathBuf = tmp_filename.into();
-    let out = tokio::fs::File::create(&tmp_filename).await?;
+    let out = File::create(&tmp_filename).await?;
     let save_timing_info = !opts.no_timing_info;
     let mut mp4 = Mp4Writer::new(audio_params, opts.allow_loss, save_timing_info, out).await?;
     let result = copy(opts, &mut session, stop_signal, &mut mp4).await;
@@ -906,12 +922,12 @@ async fn write_mp4(
     }
 }
 
-fn buf_to_avcc(nal: &[u8]) -> Vec<u8> {
-    let sz: u32 = nal.len().try_into().unwrap();
+fn buf_to_avcc(nal: &[u8]) -> Result<Vec<u8>, std::num::TryFromIntError> {
+    let sz = u32::try_from(nal.len())?;
     let mut result = vec![0u8; nal.len() + 4];
     result[0..4].copy_from_slice(&sz.to_be_bytes());
     result[4..].copy_from_slice(nal);
-    result
+    Ok(result)
 }
 
 /// Convert IP address to camera name via reverse DNS lookup.
@@ -942,8 +958,8 @@ async fn reverse_lookup(ip: std::net::IpAddr) -> anyhow::Result<String> {
     }
 
     match ip {
-        std::net::IpAddr::V4(_) => Ok(format!("ipv4-{ip}").replace(".", "-")),
-        std::net::IpAddr::V6(_) => Ok(format!("ipv6-{ip}").replace(":", "-")),
+        std::net::IpAddr::V4(_) => Ok(format!("ipv4-{ip}").replace('.', "-")),
+        std::net::IpAddr::V6(_) => Ok(format!("ipv6-{ip}").replace(':', "-")),
     }
 }
 
@@ -951,7 +967,8 @@ async fn reverse_lookup(ip: std::net::IpAddr) -> anyhow::Result<String> {
 ///
 /// Ideally, the host name in the URL will have
 async fn url2name(url: &url::Url) -> anyhow::Result<String> {
-    let name = match url.host().unwrap() {
+    let host = url.host().ok_or_else(|| anyhow!("URL {url} has no host"))?;
+    let name = match host {
         url::Host::Domain(name) => {
             // Is the host an IP address or, ideally, a name?
             let name = match std::str::FromStr::from_str(name) {
@@ -960,7 +977,9 @@ async fn url2name(url: &url::Url) -> anyhow::Result<String> {
                 // Use the name directly
                 Err(_e) => name.to_string(),
             };
-            name.split(".").next().unwrap().to_string()
+            name.split_once('.')
+                .map_or(name.as_str(), |(first, _)| first)
+                .to_string()
         }
         // Convert IP address to camera name via reverse DNS lookup.
         url::Host::Ipv4(ip) => reverse_lookup(std::net::IpAddr::V4(ip)).await?,
@@ -969,17 +988,15 @@ async fn url2name(url: &url::Url) -> anyhow::Result<String> {
     Ok(name)
 }
 
-pub async fn run(opts: Opts) -> Result<(), Error> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear sequence of setup steps, each logged as it happens"
+)]
+pub(crate) async fn run(opts: Opts) -> Result<(), Error> {
     if matches!(opts.transport, Transport::Udp(_)) && !opts.allow_loss {
         warn!("Using --transport=udp without strongly recommended --allow-loss!");
     }
 
-    let mut cam_name = None;
-    if opts.out.is_none() {
-        let name = url2name(&opts.src.url).await?;
-        tracing::info!("No MP4 output name given. Discovered camera name: \"{name}\".");
-        cam_name = Some(name);
-    }
     let (start, wait_dur) = if let Some(start) = &opts.start {
         let now = chrono::Local::now();
         let dt = chrono::NaiveDateTime::new(now.date_naive(), *start);
@@ -993,13 +1010,15 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
         (chrono::Local::now(), chrono::TimeDelta::microseconds(0))
     };
 
-    let out_path = match &opts.out {
-        Some(fname) => fname.clone(),
-        None => std::path::PathBuf::from(format!(
-            "movie{}_{}.mp4",
+    let out_path = if let Some(fname) = &opts.out {
+        fname.clone()
+    } else {
+        let cam_name = url2name(&opts.src.url).await?;
+        tracing::info!("No MP4 output name given. Discovered camera name: \"{cam_name}\".");
+        PathBuf::from(format!(
+            "movie{}_{cam_name}.mp4",
             start.format("%Y%m%d_%H%M%S"),
-            cam_name.unwrap()
-        )),
+        ))
     };
     tracing::info!("Will save MP4 file to: \"{}\"", out_path.display());
 
@@ -1014,9 +1033,8 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
         loop {
             if chrono::Local::now() >= start {
                 break;
-            } else {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
 
@@ -1032,7 +1050,10 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
             .teardown(opts.teardown),
     )
     .await?;
-    let video_stream_i = if !opts.no_video {
+    let video_stream_i = if opts.no_video {
+        tracing::info!("Ignoring video streams (if any) because of --no-video");
+        None
+    } else {
         let s = session.streams().iter().position(|s| {
             if s.media() == "video" {
                 if s.encoding_name() == "h264" {
@@ -1050,16 +1071,16 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
             tracing::info!("No suitable video stream found");
         }
         s
-    } else {
-        tracing::info!("Ignoring video streams (if any) because of --no-video");
-        None
     };
     if let Some(i) = video_stream_i {
         session
             .setup(i, SetupOptions::default().transport(opts.transport.clone()))
             .await?;
     }
-    let audio_stream = if !opts.no_audio {
+    let audio_stream = if opts.no_audio {
+        tracing::info!("Ignoring audio streams (if any) because of --no-audio");
+        None
+    } else {
         let s = session
             .streams()
             .iter()
@@ -1067,7 +1088,7 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
             .find_map(|(i, s)| match s.parameters() {
                 // Only consider audio streams that can produce a .mp4 sample
                 // entry.
-                Some(retina::codec::ParametersRef::Audio(a)) if a.mp4_sample_entry().build().is_ok() => {
+                Some(ParametersRef::Audio(a)) if a.mp4_sample_entry().build().is_ok() => {
                     tracing::info!("Using {} audio stream (rfc 6381 codec {})", s.encoding_name(), a.rfc6381_codec().unwrap_or("unknown"));
                     Some((i, Box::new(a.clone())))
                 }
@@ -1081,9 +1102,6 @@ pub async fn run(opts: Opts) -> Result<(), Error> {
             tracing::info!("No suitable audio stream found");
         }
         s
-    } else {
-        tracing::info!("Ignoring audio streams (if any) because of --no-audio");
-        None
     };
     if let Some((i, _)) = audio_stream {
         session
