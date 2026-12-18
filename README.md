@@ -2,7 +2,7 @@
 
 [![Crates.io](https://img.shields.io/crates/v/retina-record)](https://crates.io/crates/retina-record)
 [![Crate License](https://img.shields.io/crates/l/retina-record.svg)](https://crates.io/crates/retina-record)
-[![Rust](https://github.com/strawlab/retina-record/actions/workflows/rust.yml/badge.svg)](https://github.com/strawlab/retina-record/actions)
+[![CI](https://github.com/strawlab/retina-record/actions/workflows/ci.yml/badge.svg)](https://github.com/strawlab/retina-record/actions/workflows/ci.yml)
 
 Command-line application to record MP4 video from RTSP cameras.
 
@@ -59,8 +59,33 @@ internal clock on the camera.
 
 ## Installing
 
-1. [Install rust](https://www.rust-lang.org/tools/install)
-2. Run `cargo install retina-record --locked`.
+Prebuilt binaries for Linux (x86_64 and aarch64, glibc or static musl), macOS
+(Intel and Apple silicon) and Windows (x86_64) are attached to each [GitHub
+release](https://github.com/strawlab/retina-record/releases). Download and
+unpack the archive for your platform, or use an installer script.
+
+On Linux and macOS:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/strawlab/retina-record/releases/latest/download/retina-record-installer.sh | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/strawlab/retina-record/releases/latest/download/retina-record-installer.ps1 | iex"
+```
+
+The installers place `retina-record` in `~/.cargo/bin` and add that to `PATH`
+for new shells. On Linux and macOS, set `RETINA_RECORD_UNMANAGED_INSTALL` to
+install elsewhere without touching `PATH`, for example system-wide:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/strawlab/retina-record/releases/latest/download/retina-record-installer.sh | sudo env RETINA_RECORD_UNMANAGED_INSTALL=/usr/local/bin sh
+```
+
+Or build from source: [install Rust](https://www.rust-lang.org/tools/install),
+then run `cargo install retina-record --locked`.
 
 ## Running
 

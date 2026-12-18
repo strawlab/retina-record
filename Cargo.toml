@@ -7,7 +7,8 @@ authors = ["Andrew Straw <strawman@astraw.com>"]
 repository = "https://github.com/strawlab/retina-record"
 license = "MIT OR Apache-2.0"
 keywords = ["video", "camera", "mp4", "rtsp", "video-stream"]
-categories = ["network-programming", "multimedia::video"]
+categories = ["command-line-utilities", "network-programming", "multimedia::video"]
+readme = "README.md"
 description = "Command-line application to record MP4 video from RTSP cameras"
 
 [dependencies]
@@ -46,3 +47,8 @@ as_conversions = "warn"
 dbg_macro = "warn"
 todo = "warn"
 unwrap_used = "warn"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
