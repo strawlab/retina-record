@@ -101,26 +101,25 @@ pub(crate) struct Opts {
     out: Option<PathBuf>,
 }
 
-/// Converts a UTC time to a 64-bit NTP timestamp.
+/// Returns when retina read a packet from the network, as an NTP timestamp.
 ///
-/// The seconds wrap modulo 2^32, as NTP timestamps do at the end of each NTP
-/// era (the first ends in 2036).
-fn to_ntp(orig: jiff::Timestamp) -> retina::NtpTimestamp {
-    /// Seconds from the NTP epoch (1900-01-01) to the Unix epoch.
-    const NTP_UNIX_OFFSET_SECS: i128 = 2_208_988_800;
-    let unix_nanos = orig.as_nanosecond();
-    let secs = (unix_nanos.div_euclid(1_000_000_000) + NTP_UNIX_OFFSET_SECS).rem_euclid(1 << 32);
-    let secs = u64::try_from(secs).expect("a value modulo 2^32 fits in u64");
-    // The NTP fraction is in units of 2^-32 seconds; round to nearest.
-    let nanos = u64::try_from(unix_nanos.rem_euclid(1_000_000_000))
-        .expect("a value modulo 10^9 fits in u64");
-    let frac = ((nanos << 32) + 500_000_000) / 1_000_000_000;
-    retina::NtpTimestamp((secs << 32) + frac)
+/// This is taken as the bytes arrive, before depacketization and before any
+/// wait for this program to write earlier frames to disk.
+fn received_ntp(ctx: &retina::PacketContext) -> retina::NtpTimestamp {
+    retina::NtpTimestamp::from(std::time::SystemTime::from(ctx.received_wall()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conversion used for receive timestamps, as `received_ntp` applies it.
+    fn to_ntp(t: jiff::Timestamp) -> retina::NtpTimestamp {
+        let since_unix_epoch =
+            std::time::Duration::from_nanos(u64::try_from(t.as_nanosecond()).unwrap());
+        retina::NtpTimestamp::from(std::time::SystemTime::UNIX_EPOCH + since_unix_epoch)
+    }
+
     const ORIG_STR: &str = "2024-02-17T21:14:34.013+01:00";
 
     #[test]
@@ -225,8 +224,11 @@ impl SenderReportInfo {
     const fn uuid() -> &'static [u8; 16] {
         b"strawlab.org/o8B"
     }
-    fn from_sender_report(orig: &retina::rtcp::SenderReportRef<'_>) -> Self {
-        let recv = to_ntp(jiff::Timestamp::now()).0;
+    fn from_sender_report(
+        orig: &retina::rtcp::SenderReportRef<'_>,
+        received: retina::NtpTimestamp,
+    ) -> Self {
+        let recv = received.0;
         let ntp = orig.ntp_timestamp().0;
         let rtp = orig.rtp_timestamp();
         Self { recv, ntp, rtp }
@@ -246,8 +248,8 @@ impl FrameInfo {
     const fn uuid() -> &'static [u8; 16] {
         b"strawlab.org/89H"
     }
-    fn new(timestamp: retina::Timestamp) -> Self {
-        let recv = to_ntp(jiff::Timestamp::now()).0;
+    fn new(timestamp: retina::Timestamp, received: retina::NtpTimestamp) -> Self {
+        let recv = received.0;
         // The RTP timestamp on the wire is the low 32 bits of retina's
         // extended timestamp.
         let rtp = u32::try_from(timestamp.timestamp().rem_euclid(1 << 32))
@@ -715,8 +717,12 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
         Ok(())
     }
 
-    fn enqueue_sender_report(&mut self, sr: &retina::rtcp::SenderReportRef<'_>) {
-        let sri = SenderReportInfo::from_sender_report(sr);
+    fn enqueue_sender_report(
+        &mut self,
+        sr: &retina::rtcp::SenderReportRef<'_>,
+        received: retina::NtpTimestamp,
+    ) {
+        let sri = SenderReportInfo::from_sender_report(sr, received);
 
         if let Some(old_sri) = self.sender_report.replace(sri.clone()) {
             tracing::warn!(
@@ -734,7 +740,9 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
         let timing_info_buf = if self.save_timing_info {
             // For every frame, we write additional timing information.
             let mut buf = {
-                let json_buf = serde_json::to_vec(&FrameInfo::new(frame.timestamp()))?;
+                // The frame is complete when its last packet arrives.
+                let received = received_ntp(frame.end_ctx());
+                let json_buf = serde_json::to_vec(&FrameInfo::new(frame.timestamp(), received))?;
                 let rbsp_buf = udu_to_rbsp(FrameInfo::uuid(), &json_buf);
                 // Because RBSP is JSON and header, emulation protection is not
                 // needed because there are no consecutive null bytes. Thus, the
@@ -875,7 +883,7 @@ async fn copy<'a>(
                     CodecItem::Rtcp(rtcp) => {
                         if let (Some(t), Some(Ok(Some(sr)))) = (rtcp.rtp_timestamp(), rtcp.pkts().next().map(retina::rtcp::PacketRef::as_sender_report)) {
                             tracing::debug!("{}: SR ts={}", t, sr.ntp_timestamp());
-                            mp4.enqueue_sender_report(&sr);
+                            mp4.enqueue_sender_report(&sr, received_ntp(rtcp.ctx()));
                         }
                     },
                     _ => {},
@@ -1073,7 +1081,7 @@ pub(crate) async fn run(opts: Opts) -> Result<(), Error> {
         retina::client::SessionOptions::default()
             .creds(creds)
             .session_group(session_group.clone())
-            .user_agent("Retina mp4 example".to_owned())
+            .user_agent(format!("retina-record/{}", env!("CARGO_PKG_VERSION")))
             .teardown(opts.teardown)
             .receiver_reports(opts.receiver_reports)
             .session_id(opts.session_id)
