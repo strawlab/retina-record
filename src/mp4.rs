@@ -155,6 +155,39 @@ mod tests {
         }
     }
 
+    /// SPS and PPS of a 640x480 x264 stream.
+    const SPS: &[u8] = &[
+        0x67, 0x64, 0x00, 0x1e, 0xac, 0xd9, 0x40, 0xa0, 0x3d, 0xb0, 0x11, 0x00, 0x00, 0x03, 0x00,
+        0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x0f, 0x16, 0x2d, 0x96,
+    ];
+    const PPS: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+
+    /// The H.264 sample entry is the one this program wrote with its own
+    /// code before switching to retina's builder, byte for byte.
+    #[test]
+    fn h264_sample_entry() {
+        let params = retina::codec::h264::parameters_from_sps_and_pps(
+            SPS,
+            PPS,
+            retina::codec::h26x::Framing::FourByteLength,
+        )
+        .unwrap();
+        let expected = concat!(
+            "0000008861766331000000000000000100000000000000000000000000000000",
+            "028001e000480000004800000000000000010000000000000000000000000000",
+            "0000000000000000000000000000000000000018ffff00000032617663430164",
+            "001effe100196764001eacd940a03db011000003000100000300320f162d9601",
+            "000668ebe3cb22c0",
+        );
+        let entry = params.mp4_sample_entry().build().unwrap();
+        let hex = entry.iter().fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            write!(hex, "{b:02x}").unwrap();
+            hex
+        });
+        assert_eq!(hex, expected);
+    }
+
     #[test]
     fn test_ntp_decode() {
         let orig: jiff::Timestamp = ORIG_STR.parse().unwrap();
@@ -566,7 +599,9 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                             buf.put_u32(0); // version
                             buf.put_u32(u32::try_from(self.video_params.len())?); // entry_count
                             for p in &self.video_params {
-                                Self::write_video_sample_entry(buf, p)?;
+                                // retina writes the codec-specific box: avc1 with
+                                // avcC for H.264 (and hvc1 with hvcC for H.265).
+                                buf.extend_from_slice(&p.mp4_sample_entry().build()?);
                             }
                         });
                         self.video_trak.write_common_stbl_parts(buf)?;
@@ -679,39 +714,6 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                         });
                     });
                 });
-            });
-        });
-        Ok(())
-    }
-
-    fn write_video_sample_entry(
-        buf: &mut BytesMut,
-        parameters: &VideoParameters,
-    ) -> Result<(), Error> {
-        // TODO: this should move to client::VideoParameters::sample_entry() or some such.
-        write_box!(buf, b"avc1", {
-            buf.put_u32(0);
-            buf.put_u32(1); // data_reference_index = 1
-            buf.extend_from_slice(&[0; 16]);
-            buf.put_u16(u16::try_from(parameters.pixel_dimensions().0)?);
-            buf.put_u16(u16::try_from(parameters.pixel_dimensions().1)?);
-            buf.extend_from_slice(&[
-                0x00, 0x48, 0x00, 0x00, // horizresolution
-                0x00, 0x48, 0x00, 0x00, // vertresolution
-                0x00, 0x00, 0x00, 0x00, // reserved
-                0x00, 0x01, // frame count
-                0x00, 0x00, 0x00, 0x00, // compressorname
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x18, 0xff, 0xff, // depth + pre_defined
-            ]);
-            write_box!(buf, b"avcC", {
-                buf.extend_from_slice(parameters.extra_data());
             });
         });
         Ok(())
