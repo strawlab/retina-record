@@ -25,7 +25,7 @@ rtp_port=18000
 rtcp_port=18001
 url=rtsp://127.0.0.1:$rtsp_port/e2e
 fps=25
-secs=10
+secs=15
 
 engine=${CONTAINER_ENGINE:-$(command -v podman || command -v docker || true)}
 [ -n "$engine" ] || { echo "need podman or docker" >&2; exit 1; }

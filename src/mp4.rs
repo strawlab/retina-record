@@ -856,6 +856,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
 async fn copy<'a>(
     opts: &'a Opts,
     session: &'a mut retina::client::Demuxed,
+    video_stream_i: Option<usize>,
     stop_signal: Pin<Box<dyn Future<Output = Result<(), std::io::Error>>>>,
     mp4: &'a mut Mp4Writer<File>,
 ) -> Result<(), Error> {
@@ -885,7 +886,12 @@ async fn copy<'a>(
                     CodecItem::Rtcp(rtcp) => {
                         if let (Some(t), Some(Ok(Some(sr)))) = (rtcp.rtp_timestamp(), rtcp.pkts().next().map(retina::rtcp::PacketRef::as_sender_report)) {
                             tracing::debug!("{}: SR ts={}", t, sr.ntp_timestamp());
-                            mp4.enqueue_sender_report(&sr, received_ntp(rtcp.ctx()));
+                            // Only the video stream's reports relate the frames'
+                            // RTP timestamps to the camera's wall clock; other
+                            // streams have their own RTP clocks.
+                            if Some(rtcp.stream_id()) == video_stream_i {
+                                mp4.enqueue_sender_report(&sr, received_ntp(rtcp.ctx()));
+                            }
                         }
                     },
                     _ => {},
@@ -909,6 +915,7 @@ async fn write_mp4(
     out_path: &std::path::Path,
     opts: &Opts,
     session: retina::client::Session<retina::client::Described>,
+    video_stream_i: Option<usize>,
     audio_params: Option<Box<AudioParameters>>,
     stop_signal: Pin<Box<dyn Future<Output = Result<(), std::io::Error>>>>,
 ) -> Result<(), Error> {
@@ -933,7 +940,7 @@ async fn write_mp4(
     let out = File::create(&tmp_filename).await?;
     let save_timing_info = !opts.no_timing_info;
     let mut mp4 = Mp4Writer::new(audio_params, opts.allow_loss, save_timing_info, out).await?;
-    let result = copy(opts, &mut session, stop_signal, &mut mp4).await;
+    let result = copy(opts, &mut session, video_stream_i, stop_signal, &mut mp4).await;
     if let Err(e) = result {
         // Log errors about finishing, returning the original error.
         if let Err(e) = mp4.finish().await {
@@ -1155,6 +1162,7 @@ pub(crate) async fn run(opts: Opts) -> Result<(), Error> {
         &out_path,
         &opts,
         session,
+        video_stream_i,
         audio_stream.map(|(_i, p)| p),
         stop_signal,
     )
