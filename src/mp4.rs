@@ -28,14 +28,39 @@ pub(crate) struct Opts {
     #[command(flatten)]
     src: super::Source,
 
-    /// Policy for handling the `rtptime` parameter normally seem in the `RTP-Info` header.
+    /// Policy for handling the `rtptime` parameter normally seen in the `RTP-Info` header.
     /// One of `default`, `require`, `ignore`, `permissive`.
     #[arg(default_value_t, long)]
     initial_timestamp: retina::client::InitialTimestampPolicy,
 
-    /// Policy for handling unknown ssrcs in RTCP packets.
+    /// Policy for handling unknown ssrcs in RTCP packets: `default`,
+    /// `abort-session`, `drop-packets`, or `process-packets`.
     #[arg(default_value_t, long)]
     unknown_rtcp_ssrc: retina::client::UnknownRtcpSsrcPolicy,
+
+    /// Whether to send RTCP receiver reports, which tell the camera about
+    /// packet loss and jitter: `default` (currently `never`), `never`, or
+    /// `always`.
+    ///
+    /// RFC 3550 recommends them. Most cameras ignore them, but a camera may use
+    /// them to adapt what it sends, which matters mainly with `--transport=udp`.
+    #[arg(default_value_t, long)]
+    receiver_reports: retina::client::ReceiverReportPolicy,
+
+    /// Policy for handling the `seq` parameter normally seen in the `RTP-Info`
+    /// header: `default`, `respect`, `ignore-suspicious-values`, or `ignore`.
+    #[arg(default_value_t, long)]
+    initial_seq: retina::client::InitialSequenceNumberPolicy,
+
+    /// Policy for the session ID returned by `SETUP`: `default`,
+    /// `require-match`, or `use-first` (needed by some broken cameras).
+    #[arg(default_value_t, long)]
+    session_id: retina::client::SessionIdPolicy,
+
+    /// Local IP address to connect from, for hosts with several addresses
+    /// where the default choice has no route back from the camera.
+    #[arg(long, value_name = "IP")]
+    bind: Option<std::net::IpAddr>,
 
     /// Don't attempt to include video streams.
     #[arg(long)]
@@ -885,6 +910,7 @@ async fn write_mp4(
         .play(
             retina::client::PlayOptions::default()
                 .initial_timestamp(opts.initial_timestamp)
+                .initial_seq(opts.initial_seq)
                 .enforce_timestamps_with_max_jump_secs(NonZeroU32::new(10).expect("10 is nonzero"))
                 .unknown_rtcp_ssrc(opts.unknown_rtcp_ssrc),
         )
@@ -1048,7 +1074,10 @@ pub(crate) async fn run(opts: Opts) -> Result<(), Error> {
             .creds(creds)
             .session_group(session_group.clone())
             .user_agent("Retina mp4 example".to_owned())
-            .teardown(opts.teardown),
+            .teardown(opts.teardown)
+            .receiver_reports(opts.receiver_reports)
+            .session_id(opts.session_id)
+            .bind(opts.bind),
     )
     .await?;
     let video_stream_i = if opts.no_video {
