@@ -22,40 +22,97 @@ Documentation and repository at
 
 ## Timing data
 
-`retina-record` saves additional timing data during recording. This allows
-best-effort reconstruction of the timing of individual camera frames and
-synchronizing videos from multiple cameras. The overall philosophy is to log, in
-a lossless manner, the timing information sent from the camera as well as the
-nanosecond-specified time at which `retina-record` received the data. If the
-camera has a good internal clock (e.g. because it is using a well behaved NTP
-client), the timestamps from the camera alone should be sufficient to
-reconstruct quite precisely (see below for details about "quite precisely") when
-images were acquired. Alternatively, if the camera's internal clock is not as
-ideal, the timestamps saved by `retina-record` can be used to align the data
-under the assumptions that network delays are insignificant and that the clock
-of the PC on which `retina-record` runs is reliable. Furthermore, supported by
-the partial redundancy of these data types, more sophisticated time
-reconstruction approaches can be implemented on videos recorded with
-`retina-record`. These data are saved in the H264 video track in the MP4 file
-using Supplemental Enhancement Information (SEI).
+`retina-record` saves timing data inline with the video, so that the time at
+which each frame was captured can be reconstructed afterwards, for example to
+synchronize several cameras. It records the timing information the camera
+sends without interpreting it, together with the time at which each piece
+arrived at the recording computer. The data are stored in the H.264 video
+track as Supplemental Enhancement Information (SEI) messages, which video
+players and decoders ignore.
 
-### Frame timing data
+### The clocks involved
 
-Each frame is stored with its "RTP timestamp" from the camera and the
-"receive timestamp" from `retina-record`. The formal description of the data
-saved in the H264 stream as Supplemental Enhancement Information (SEI) is at
-[strawlab.org/89H](https://strawlab.org/89H/).
+Three clocks contribute, and they differ greatly in quality:
 
-### Sender report timing data
+1. **The camera's RTP clock.** Every frame carries an RTP timestamp, a 32-bit
+   counter that runs at nominally 90 kHz from a random starting value. It is
+   driven by the camera's own oscillator, so its true rate differs from 90 kHz
+   by the oscillator's error (often tens of parts per million, which adds up
+   to tens of milliseconds over ten minutes). By the RTP standard it marks the
+   sampling instant of the frame, but which moment a camera actually uses
+   (exposure, readout or encoding) is up to its implementation. It wraps
+   around every 13.25 hours.
+2. **The camera's wall clock.** Every few seconds the camera sends an RTCP
+   sender report pairing a wall-clock time (64-bit NTP format, UTC) with the
+   RTP timestamp of the same instant. Its accuracy is whatever the camera's
+   clock is: excellent on a camera synchronized by PTP or a good NTP client,
+   but on many cameras it is free-running, set by hand, or off by whole hours
+   or seconds (e.g. local time instead of UTC, or TAI instead of UTC).
+3. **The recording computer's clock.** `retina-record` stamps everything it
+   receives with the time at which retina read the packet from the network,
+   taken from the computer's realtime clock (UTC, NTP format). This is as good
+   as that computer's synchronization (NTP: around a millisecond; PTP: better),
+   but it includes the delay from capture to arrival: the camera's processing
+   and encoding, which is roughly constant for a given camera and settings, plus
+   network jitter.
 
-Occasional (every few seconds) sender reports from the camera with additional
-NTP timestamps are stored alongside RTP and receive timestamps. The formal
-description of the data saved in the H264 stream as Supplemental Enhancement
-Information (SEI) is at [strawlab.org/o8B](https://strawlab.org/o8B/).
+### What is saved
 
-The NTP timestamps are in the 64-bit NTP timestamp format and thus theoretically
-have nanosecond-level precision. Practically, this depends on the quality of the
-internal clock on the camera.
+For **every video frame**, a frame record
+([strawlab.org/89H](https://strawlab.org/89H/)) with:
+
+- `rtp`: the frame's RTP timestamp, from the camera's RTP clock (1).
+- `recv`: when the frame's last packet was read from the network, from the
+  recording computer's clock (3).
+
+For **every RTCP sender report of the video stream**, a sender-report record
+([strawlab.org/o8B](https://strawlab.org/o8B/)), placed in front of the frame
+record of the next frame, with:
+
+- `ntp`: the camera's wall-clock time (2) of the instant the report describes.
+- `rtp`: the RTP timestamp (1) of that same instant.
+- `recv`: when the report was read from the network (3).
+
+Only the video stream's sender reports are saved. Other streams, such as
+audio, run their own RTP clocks at other rates, so their reports say nothing
+about the frames' RTP timestamps.
+
+The `.mp4` container itself carries only relative timing: each frame's
+presentation time is its RTP timestamp minus the first frame's, on the
+nominal 90 kHz scale. The container's creation times are left at zero. When
+no output file name is given, the generated one contains the recording
+computer's local start time, to the second.
+
+### Reconstructing frame times
+
+Two routes, which can be combined and cross-checked:
+
+- **From the recording computer's clock.** Fit `recv` against `rtp` over the
+  frame records. Delays only ever add, so fit the lower envelope of the points
+  (or a robust line through it) rather than a least-squares line: this removes
+  network jitter and also measures the true rate of the camera's RTP clock. The
+  result is the earliest arrival time of each frame, which is later than its
+  capture by the camera's processing latency. That latency is unknown but
+  roughly constant for one camera model and configuration. Between cameras of
+  different models or settings it can differ by tens of milliseconds, so
+  calibrate it, for example by filming a shared event such as an LED flash.
+- **From the camera's clock.** If the camera's clock is well synchronized, a
+  frame's camera time is the `ntp` of a nearby sender report plus the
+  difference in `rtp` divided by the RTP clock rate. Use the sender reports to
+  measure that rate (from consecutive `ntp`/`rtp` pairs) rather than assuming
+  90 kHz. This avoids the network delay entirely, and if the camera's RTP
+  timestamps mark the exposure, it gives the capture time directly.
+
+To judge whether a camera's clock can be trusted, look at `recv - ntp` over
+its sender-report records. With both clocks synchronized this is a small,
+steady positive network delay. If it is large, drifts, or jumps, the camera's
+clock is not usable, and the recording computer's clock is the reference
+instead.
+
+Files recorded before version 0.2.3 differ in two ways: their `recv` values
+were taken when `retina-record` processed the frame or report, slightly later
+than arrival, and their sender-report records may include audio-stream reports
+(recognizable because their `rtp` values do not lie on the frames' timeline).
 
 ## Installing
 
