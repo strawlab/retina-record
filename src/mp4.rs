@@ -28,14 +28,39 @@ pub(crate) struct Opts {
     #[command(flatten)]
     src: super::Source,
 
-    /// Policy for handling the `rtptime` parameter normally seem in the `RTP-Info` header.
+    /// Policy for handling the `rtptime` parameter normally seen in the `RTP-Info` header.
     /// One of `default`, `require`, `ignore`, `permissive`.
     #[arg(default_value_t, long)]
     initial_timestamp: retina::client::InitialTimestampPolicy,
 
-    /// Policy for handling unknown ssrcs in RTCP packets.
+    /// Policy for handling unknown ssrcs in RTCP packets: `default`,
+    /// `abort-session`, `drop-packets`, or `process-packets`.
     #[arg(default_value_t, long)]
     unknown_rtcp_ssrc: retina::client::UnknownRtcpSsrcPolicy,
+
+    /// Whether to send RTCP receiver reports, which tell the camera about
+    /// packet loss and jitter: `default` (currently `never`), `never`, or
+    /// `always`.
+    ///
+    /// RFC 3550 recommends them. Most cameras ignore them, but a camera may use
+    /// them to adapt what it sends, which matters mainly with `--transport=udp`.
+    #[arg(default_value_t, long)]
+    receiver_reports: retina::client::ReceiverReportPolicy,
+
+    /// Policy for handling the `seq` parameter normally seen in the `RTP-Info`
+    /// header: `default`, `respect`, `ignore-suspicious-values`, or `ignore`.
+    #[arg(default_value_t, long)]
+    initial_seq: retina::client::InitialSequenceNumberPolicy,
+
+    /// Policy for the session ID returned by `SETUP`: `default`,
+    /// `require-match`, or `use-first` (needed by some broken cameras).
+    #[arg(default_value_t, long)]
+    session_id: retina::client::SessionIdPolicy,
+
+    /// Local IP address to connect from, for hosts with several addresses
+    /// where the default choice has no route back from the camera.
+    #[arg(long, value_name = "IP")]
+    bind: Option<std::net::IpAddr>,
 
     /// Don't attempt to include video streams.
     #[arg(long)]
@@ -76,26 +101,25 @@ pub(crate) struct Opts {
     out: Option<PathBuf>,
 }
 
-/// Converts a UTC time to a 64-bit NTP timestamp.
+/// Returns when retina read a packet from the network, as an NTP timestamp.
 ///
-/// The seconds wrap modulo 2^32, as NTP timestamps do at the end of each NTP
-/// era (the first ends in 2036).
-fn to_ntp(orig: jiff::Timestamp) -> retina::NtpTimestamp {
-    /// Seconds from the NTP epoch (1900-01-01) to the Unix epoch.
-    const NTP_UNIX_OFFSET_SECS: i128 = 2_208_988_800;
-    let unix_nanos = orig.as_nanosecond();
-    let secs = (unix_nanos.div_euclid(1_000_000_000) + NTP_UNIX_OFFSET_SECS).rem_euclid(1 << 32);
-    let secs = u64::try_from(secs).expect("a value modulo 2^32 fits in u64");
-    // The NTP fraction is in units of 2^-32 seconds; round to nearest.
-    let nanos = u64::try_from(unix_nanos.rem_euclid(1_000_000_000))
-        .expect("a value modulo 10^9 fits in u64");
-    let frac = ((nanos << 32) + 500_000_000) / 1_000_000_000;
-    retina::NtpTimestamp((secs << 32) + frac)
+/// This is taken as the bytes arrive, before depacketization and before any
+/// wait for this program to write earlier frames to disk.
+fn received_ntp(ctx: &retina::PacketContext) -> retina::NtpTimestamp {
+    retina::NtpTimestamp::from(std::time::SystemTime::from(ctx.received_wall()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The conversion used for receive timestamps, as `received_ntp` applies it.
+    fn to_ntp(t: jiff::Timestamp) -> retina::NtpTimestamp {
+        let since_unix_epoch =
+            std::time::Duration::from_nanos(u64::try_from(t.as_nanosecond()).unwrap());
+        retina::NtpTimestamp::from(std::time::SystemTime::UNIX_EPOCH + since_unix_epoch)
+    }
+
     const ORIG_STR: &str = "2024-02-17T21:14:34.013+01:00";
 
     #[test]
@@ -129,6 +153,39 @@ mod tests {
             assert_eq!(&rbsp[2..2 + expected.len()], expected, "len {len}");
             assert_eq!(rbsp.len(), 2 + expected.len() + 16 + len + 1);
         }
+    }
+
+    /// SPS and PPS of a 640x480 x264 stream.
+    const SPS: &[u8] = &[
+        0x67, 0x64, 0x00, 0x1e, 0xac, 0xd9, 0x40, 0xa0, 0x3d, 0xb0, 0x11, 0x00, 0x00, 0x03, 0x00,
+        0x01, 0x00, 0x00, 0x03, 0x00, 0x32, 0x0f, 0x16, 0x2d, 0x96,
+    ];
+    const PPS: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+
+    /// The H.264 sample entry is the one this program wrote with its own
+    /// code before switching to retina's builder, byte for byte.
+    #[test]
+    fn h264_sample_entry() {
+        let params = retina::codec::h264::parameters_from_sps_and_pps(
+            SPS,
+            PPS,
+            retina::codec::h26x::Framing::FourByteLength,
+        )
+        .unwrap();
+        let expected = concat!(
+            "0000008861766331000000000000000100000000000000000000000000000000",
+            "028001e000480000004800000000000000010000000000000000000000000000",
+            "0000000000000000000000000000000000000018ffff00000032617663430164",
+            "001effe100196764001eacd940a03db011000003000100000300320f162d9601",
+            "000668ebe3cb22c0",
+        );
+        let entry = params.mp4_sample_entry().build().unwrap();
+        let hex = entry.iter().fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            write!(hex, "{b:02x}").unwrap();
+            hex
+        });
+        assert_eq!(hex, expected);
     }
 
     #[test]
@@ -180,6 +237,9 @@ pub(crate) struct Mp4Writer<W: AsyncWrite + AsyncSeek + Send + Unpin> {
     save_timing_info: bool,
     sender_report: Option<SenderReportInfo>,
 
+    /// Video frames dropped because they came before the first keyframe.
+    skipped_before_keyframe: u64,
+
     video_trak: TrakTracker,
     audio_trak: TrakTracker,
     inner: W,
@@ -200,8 +260,11 @@ impl SenderReportInfo {
     const fn uuid() -> &'static [u8; 16] {
         b"strawlab.org/o8B"
     }
-    fn from_sender_report(orig: &retina::rtcp::SenderReportRef<'_>) -> Self {
-        let recv = to_ntp(jiff::Timestamp::now()).0;
+    fn from_sender_report(
+        orig: &retina::rtcp::SenderReportRef<'_>,
+        received: retina::NtpTimestamp,
+    ) -> Self {
+        let recv = received.0;
         let ntp = orig.ntp_timestamp().0;
         let rtp = orig.rtp_timestamp();
         Self { recv, ntp, rtp }
@@ -221,8 +284,8 @@ impl FrameInfo {
     const fn uuid() -> &'static [u8; 16] {
         b"strawlab.org/89H"
     }
-    fn new(timestamp: retina::Timestamp) -> Self {
-        let recv = to_ntp(jiff::Timestamp::now()).0;
+    fn new(timestamp: retina::Timestamp, received: retina::NtpTimestamp) -> Self {
+        let recv = received.0;
         // The RTP timestamp on the wire is the low 32 bits of retina's
         // extended timestamp.
         let rtp = u32::try_from(timestamp.timestamp().rem_euclid(1 << 32))
@@ -420,6 +483,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
             video_sync_sample_nums: Vec::new(),
             save_timing_info,
             sender_report: None,
+            skipped_before_keyframe: 0,
             mdat_start,
             mdat_pos: mdat_start,
         })
@@ -539,7 +603,9 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
                             buf.put_u32(0); // version
                             buf.put_u32(u32::try_from(self.video_params.len())?); // entry_count
                             for p in &self.video_params {
-                                Self::write_video_sample_entry(buf, p)?;
+                                // retina writes the codec-specific box: avc1 with
+                                // avcC for H.264 (and hvc1 with hvcC for H.265).
+                                buf.extend_from_slice(&p.mp4_sample_entry().build()?);
                             }
                         });
                         self.video_trak.write_common_stbl_parts(buf)?;
@@ -657,41 +723,12 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
         Ok(())
     }
 
-    fn write_video_sample_entry(
-        buf: &mut BytesMut,
-        parameters: &VideoParameters,
-    ) -> Result<(), Error> {
-        // TODO: this should move to client::VideoParameters::sample_entry() or some such.
-        write_box!(buf, b"avc1", {
-            buf.put_u32(0);
-            buf.put_u32(1); // data_reference_index = 1
-            buf.extend_from_slice(&[0; 16]);
-            buf.put_u16(u16::try_from(parameters.pixel_dimensions().0)?);
-            buf.put_u16(u16::try_from(parameters.pixel_dimensions().1)?);
-            buf.extend_from_slice(&[
-                0x00, 0x48, 0x00, 0x00, // horizresolution
-                0x00, 0x48, 0x00, 0x00, // vertresolution
-                0x00, 0x00, 0x00, 0x00, // reserved
-                0x00, 0x01, // frame count
-                0x00, 0x00, 0x00, 0x00, // compressorname
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x00, 0x00, 0x00, //
-                0x00, 0x18, 0xff, 0xff, // depth + pre_defined
-            ]);
-            write_box!(buf, b"avcC", {
-                buf.extend_from_slice(parameters.extra_data());
-            });
-        });
-        Ok(())
-    }
-
-    fn enqueue_sender_report(&mut self, sr: &retina::rtcp::SenderReportRef<'_>) {
-        let sri = SenderReportInfo::from_sender_report(sr);
+    fn enqueue_sender_report(
+        &mut self,
+        sr: &retina::rtcp::SenderReportRef<'_>,
+        received: retina::NtpTimestamp,
+    ) {
+        let sri = SenderReportInfo::from_sender_report(sr, received);
 
         if let Some(old_sri) = self.sender_report.replace(sri.clone()) {
             tracing::warn!(
@@ -706,10 +743,27 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
         stream: &retina::client::Stream,
         frame: retina::codec::VideoFrame,
     ) -> Result<(), Error> {
+        // Start the file at a keyframe. Frames before it cannot be decoded,
+        // and decoders drop them, which would shift decoded frame numbers
+        // against the per-frame timing records.
+        if self.video_trak.samples == 0 {
+            if !frame.is_random_access_point() {
+                self.skipped_before_keyframe += 1;
+                return Ok(());
+            }
+            if self.skipped_before_keyframe > 0 {
+                info!(
+                    "Skipped {} video frames received before the first keyframe",
+                    self.skipped_before_keyframe
+                );
+            }
+        }
         let timing_info_buf = if self.save_timing_info {
             // For every frame, we write additional timing information.
             let mut buf = {
-                let json_buf = serde_json::to_vec(&FrameInfo::new(frame.timestamp()))?;
+                // The frame is complete when its last packet arrives.
+                let received = received_ntp(frame.end_ctx());
+                let json_buf = serde_json::to_vec(&FrameInfo::new(frame.timestamp(), received))?;
                 let rbsp_buf = udu_to_rbsp(FrameInfo::uuid(), &json_buf);
                 // Because RBSP is JSON and header, emulation protection is not
                 // needed because there are no consecutive null bytes. Thus, the
@@ -817,10 +871,47 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
     }
 }
 
+/// Adds the likely cause to a session error where one is known.
+///
+/// retina refuses an RTP timestamp that steps backwards, before the frame it
+/// starts reaches us. A camera that sends B-frames does exactly that: frames
+/// arrive in decoding order, so one shown before its predecessor carries an
+/// earlier timestamp. The stream's SPS usually says whether it reorders frames.
+fn explain_session_error(
+    e: retina::Error,
+    session: &retina::client::Demuxed,
+    video_stream_i: Option<usize>,
+) -> Error {
+    // retina's error is opaque; its message is all there is to go on.
+    if !e.to_string().contains("Timestamp jumped -") {
+        return e.into();
+    }
+    let video_params = video_stream_i.and_then(|i| match session.streams()[i].parameters() {
+        Some(ParametersRef::Video(p)) => Some(p),
+        _ => None,
+    });
+    let reorder = video_params.and_then(|p| crate::h264::declared_reorder_frames(p.extra_data()));
+    match reorder {
+        Some(0) => e.into(),
+        Some(n) => Error::new(e).context(format!(
+            "the camera sends B-frames: its H.264 stream declares up to {n} reordered \
+             frames, which arrive in decoding order with timestamps stepping backwards. \
+             retina-record does not support B-frames; turn them off in the camera's \
+             encoder settings"
+        )),
+        None => Error::new(e).context(
+            "a timestamp stepping backwards like this is what B-frames cause: they arrive \
+             in decoding order rather than display order. retina-record does not support \
+             B-frames; if the camera's encoder uses them, turn them off",
+        ),
+    }
+}
+
 /// Copies packets from `session` to `mp4` without handling any cleanup on error.
 async fn copy<'a>(
     opts: &'a Opts,
     session: &'a mut retina::client::Demuxed,
+    video_stream_i: Option<usize>,
     stop_signal: Pin<Box<dyn Future<Output = Result<(), std::io::Error>>>>,
     mp4: &'a mut Mp4Writer<File>,
 ) -> Result<(), Error> {
@@ -835,7 +926,9 @@ async fn copy<'a>(
     loop {
         tokio::select! {
             pkt = session.next() => {
-                match pkt.ok_or_else(|| anyhow!("RTSP session demuxer received end of stream"))?? {
+                let pkt = pkt.ok_or_else(|| anyhow!("RTSP session demuxer received end of stream"))?;
+                let pkt = pkt.map_err(|e| explain_session_error(e, session, video_stream_i))?;
+                match pkt {
                     CodecItem::VideoFrame(f) => {
                         let stream = &session.streams()[f.stream_id()];
                         let start_ctx = *f.start_ctx();
@@ -850,7 +943,12 @@ async fn copy<'a>(
                     CodecItem::Rtcp(rtcp) => {
                         if let (Some(t), Some(Ok(Some(sr)))) = (rtcp.rtp_timestamp(), rtcp.pkts().next().map(retina::rtcp::PacketRef::as_sender_report)) {
                             tracing::debug!("{}: SR ts={}", t, sr.ntp_timestamp());
-                            mp4.enqueue_sender_report(&sr);
+                            // Only the video stream's reports relate the frames'
+                            // RTP timestamps to the camera's wall clock; other
+                            // streams have their own RTP clocks.
+                            if Some(rtcp.stream_id()) == video_stream_i {
+                                mp4.enqueue_sender_report(&sr, received_ntp(rtcp.ctx()));
+                            }
                         }
                     },
                     _ => {},
@@ -874,6 +972,7 @@ async fn write_mp4(
     out_path: &std::path::Path,
     opts: &Opts,
     session: retina::client::Session<retina::client::Described>,
+    video_stream_i: Option<usize>,
     audio_params: Option<Box<AudioParameters>>,
     stop_signal: Pin<Box<dyn Future<Output = Result<(), std::io::Error>>>>,
 ) -> Result<(), Error> {
@@ -885,6 +984,7 @@ async fn write_mp4(
         .play(
             retina::client::PlayOptions::default()
                 .initial_timestamp(opts.initial_timestamp)
+                .initial_seq(opts.initial_seq)
                 .enforce_timestamps_with_max_jump_secs(NonZeroU32::new(10).expect("10 is nonzero"))
                 .unknown_rtcp_ssrc(opts.unknown_rtcp_ssrc),
         )
@@ -897,7 +997,7 @@ async fn write_mp4(
     let out = File::create(&tmp_filename).await?;
     let save_timing_info = !opts.no_timing_info;
     let mut mp4 = Mp4Writer::new(audio_params, opts.allow_loss, save_timing_info, out).await?;
-    let result = copy(opts, &mut session, stop_signal, &mut mp4).await;
+    let result = copy(opts, &mut session, video_stream_i, stop_signal, &mut mp4).await;
     if let Err(e) = result {
         // Log errors about finishing, returning the original error.
         if let Err(e) = mp4.finish().await {
@@ -1047,8 +1147,11 @@ pub(crate) async fn run(opts: Opts) -> Result<(), Error> {
         retina::client::SessionOptions::default()
             .creds(creds)
             .session_group(session_group.clone())
-            .user_agent("Retina mp4 example".to_owned())
-            .teardown(opts.teardown),
+            .user_agent(format!("retina-record/{}", env!("CARGO_PKG_VERSION")))
+            .teardown(opts.teardown)
+            .receiver_reports(opts.receiver_reports)
+            .session_id(opts.session_id)
+            .bind(opts.bind),
     )
     .await?;
     let video_stream_i = if opts.no_video {
@@ -1116,6 +1219,7 @@ pub(crate) async fn run(opts: Opts) -> Result<(), Error> {
         &out_path,
         &opts,
         session,
+        video_stream_i,
         audio_stream.map(|(_i, p)| p),
         stop_signal,
     )
