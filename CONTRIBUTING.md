@@ -10,6 +10,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+`tests/e2e/run.sh` records from a real RTSP server without needing a camera:
+it runs [MediaMTX](https://github.com/bluenviron/mediamtx) in a container
+(podman or docker), publishes a synthetic H.264 + AAC stream to it with
+ffmpeg, records it over TCP and UDP, and checks the files, including the
+timing records. It needs ffmpeg (with libx264) and python3 and takes about
+half a minute. CI runs it too; run it locally before a release.
+
 The lint set in `Cargo.toml` is strict. Where a lint must be silenced, use
 `#[expect(lint, reason = "...")]`, never `#[allow]`, so the exception is
 removed again once it is no longer needed.
