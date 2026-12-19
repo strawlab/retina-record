@@ -4,7 +4,7 @@
 # Starts a MediaMTX RTSP server in a container, publishes a synthetic H.264 +
 # AAC stream to it with ffmpeg, records it with retina-record over TCP and over
 # UDP (with RTCP receiver reports on), and checks each recording: frame count,
-# error-free decoding, and the timing SEI records (see check_timing.py). Also
+# a keyframe first, error-free decoding, and the timing SEI records (see check_timing.py). Also
 # publishes a stream with B-frames and checks that retina-record refuses it,
 # naming B-frames as the cause.
 #
@@ -101,9 +101,15 @@ for transport in tcp udp; do
     frames=$(ffprobe -v error -select_streams v:0 -count_packets \
         -show_entries stream=nb_read_packets -of csv=p=0 "$out")
     audio=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$out")
-    min_frames=$(((secs - 1) * fps))
+    # Recording starts at the first keyframe, up to one GOP (2 s) in.
+    min_frames=$(((secs - 3) * fps))
     if [ "$frames" -lt "$min_frames" ]; then
         echo "  ERROR: $frames video frames, expected at least $min_frames"; status=1
+    fi
+    first_flags=$(ffprobe -v error -select_streams v:0 -show_entries packet=flags \
+        -read_intervals "%+#1" -of csv=p=0 "$out")
+    if [[ "$first_flags" != K* ]]; then
+        echo "  ERROR: the first video frame is not a keyframe"; status=1
     fi
     if [ "$audio" != aac ]; then
         echo "  ERROR: audio stream is '$audio', expected aac"; status=1

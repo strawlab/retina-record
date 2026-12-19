@@ -66,6 +66,10 @@ For **every video frame**, a frame record
 - `recv`: when the frame's last packet was read from the network, from the
   recording computer's clock (3).
 
+A recording starts at the first keyframe received; frames before it, which could
+not be decoded, are not saved. So the n-th frame a decoder outputs belongs to the
+n-th frame record.
+
 For **every RTCP sender report of the video stream**, a sender-report record
 ([strawlab.org/o8B](https://strawlab.org/o8B/)), placed in front of the frame
 record of the next frame, with:

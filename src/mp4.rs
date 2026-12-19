@@ -237,6 +237,9 @@ pub(crate) struct Mp4Writer<W: AsyncWrite + AsyncSeek + Send + Unpin> {
     save_timing_info: bool,
     sender_report: Option<SenderReportInfo>,
 
+    /// Video frames dropped because they came before the first keyframe.
+    skipped_before_keyframe: u64,
+
     video_trak: TrakTracker,
     audio_trak: TrakTracker,
     inner: W,
@@ -480,6 +483,7 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
             video_sync_sample_nums: Vec::new(),
             save_timing_info,
             sender_report: None,
+            skipped_before_keyframe: 0,
             mdat_start,
             mdat_pos: mdat_start,
         })
@@ -739,6 +743,21 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
         stream: &retina::client::Stream,
         frame: retina::codec::VideoFrame,
     ) -> Result<(), Error> {
+        // Start the file at a keyframe. Frames before it cannot be decoded,
+        // and decoders drop them, which would shift decoded frame numbers
+        // against the per-frame timing records.
+        if self.video_trak.samples == 0 {
+            if !frame.is_random_access_point() {
+                self.skipped_before_keyframe += 1;
+                return Ok(());
+            }
+            if self.skipped_before_keyframe > 0 {
+                info!(
+                    "Skipped {} video frames received before the first keyframe",
+                    self.skipped_before_keyframe
+                );
+            }
+        }
         let timing_info_buf = if self.save_timing_info {
             // For every frame, we write additional timing information.
             let mut buf = {
