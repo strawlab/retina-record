@@ -852,6 +852,42 @@ impl<W: AsyncWrite + AsyncSeek + Send + Unpin> Mp4Writer<W> {
     }
 }
 
+/// Adds the likely cause to a session error where one is known.
+///
+/// retina refuses an RTP timestamp that steps backwards, before the frame it
+/// starts reaches us. A camera that sends B-frames does exactly that: frames
+/// arrive in decoding order, so one shown before its predecessor carries an
+/// earlier timestamp. The stream's SPS usually says whether it reorders frames.
+fn explain_session_error(
+    e: retina::Error,
+    session: &retina::client::Demuxed,
+    video_stream_i: Option<usize>,
+) -> Error {
+    // retina's error is opaque; its message is all there is to go on.
+    if !e.to_string().contains("Timestamp jumped -") {
+        return e.into();
+    }
+    let video_params = video_stream_i.and_then(|i| match session.streams()[i].parameters() {
+        Some(ParametersRef::Video(p)) => Some(p),
+        _ => None,
+    });
+    let reorder = video_params.and_then(|p| crate::h264::declared_reorder_frames(p.extra_data()));
+    match reorder {
+        Some(0) => e.into(),
+        Some(n) => Error::new(e).context(format!(
+            "the camera sends B-frames: its H.264 stream declares up to {n} reordered \
+             frames, which arrive in decoding order with timestamps stepping backwards. \
+             retina-record does not support B-frames; turn them off in the camera's \
+             encoder settings"
+        )),
+        None => Error::new(e).context(
+            "a timestamp stepping backwards like this is what B-frames cause: they arrive \
+             in decoding order rather than display order. retina-record does not support \
+             B-frames; if the camera's encoder uses them, turn them off",
+        ),
+    }
+}
+
 /// Copies packets from `session` to `mp4` without handling any cleanup on error.
 async fn copy<'a>(
     opts: &'a Opts,
@@ -871,7 +907,9 @@ async fn copy<'a>(
     loop {
         tokio::select! {
             pkt = session.next() => {
-                match pkt.ok_or_else(|| anyhow!("RTSP session demuxer received end of stream"))?? {
+                let pkt = pkt.ok_or_else(|| anyhow!("RTSP session demuxer received end of stream"))?;
+                let pkt = pkt.map_err(|e| explain_session_error(e, session, video_stream_i))?;
+                match pkt {
                     CodecItem::VideoFrame(f) => {
                         let stream = &session.streams()[f.stream_id()];
                         let start_ctx = *f.start_ctx();

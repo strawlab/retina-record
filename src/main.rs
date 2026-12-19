@@ -6,6 +6,7 @@
 //! Documentation and repository at
 //! [github.com/strawlab/retina-record](https://github.com/strawlab/retina-record).
 
+mod h264;
 mod logging;
 mod mp4;
 

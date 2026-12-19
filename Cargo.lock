@@ -1338,6 +1338,7 @@ dependencies = [
  "bytes",
  "clap",
  "futures",
+ "h264-reader",
  "hickory-resolver",
  "jiff 1.1.1",
  "retina",

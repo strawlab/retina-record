@@ -16,7 +16,8 @@ Documentation and repository at
 * Stores additional timing data inline in the .mp4 file. See "Timing data"
   below.
 * Based on the [`retina`](https://crates.io/crates/retina) Rust crate to support
-  H264 RTSP cameras. This is the same library underlying [Moonfire
+  H264 RTSP cameras. B-frames are not supported: turn them off in the camera's
+  encoder settings. A recording that fails on them says so. This is the same library underlying [Moonfire
   NVR](https://github.com/scottlamb/moonfire-nvr).
 * Written in pure Rust.
 

@@ -4,7 +4,9 @@
 # Starts a MediaMTX RTSP server in a container, publishes a synthetic H.264 +
 # AAC stream to it with ffmpeg, records it with retina-record over TCP and over
 # UDP (with RTCP receiver reports on), and checks each recording: frame count,
-# error-free decoding, and the timing SEI records (see check_timing.py).
+# error-free decoding, and the timing SEI records (see check_timing.py). Also
+# publishes a stream with B-frames and checks that retina-record refuses it,
+# naming B-frames as the cause.
 #
 # Needs: podman or docker, ffmpeg and ffprobe (with libx264), python3.
 #
@@ -37,8 +39,10 @@ fi
 work=$(mktemp -d)
 container=retina-record-e2e-$$
 ffmpeg_pid=
+bframes_pid=
 cleanup() {
     [ -n "$ffmpeg_pid" ] && kill "$ffmpeg_pid" 2>/dev/null || true
+    [ -n "$bframes_pid" ] && kill "$bframes_pid" 2>/dev/null || true
     "$engine" rm -f "$container" >/dev/null 2>&1 || true
     if [ "${KEEP_WORKDIR:-}" = 1 ]; then echo "kept $work"; else rm -rf "$work"; fi
 }
@@ -71,6 +75,15 @@ ffmpeg -hide_banner -loglevel error -re \
 ffmpeg_pid=$!
 wait_for "the test stream" ffprobe -v error -rtsp_transport tcp -i "$url"
 
+# Without -tune zerolatency, x264 uses B-frames.
+bframes_url=${url}-bframes
+ffmpeg -hide_banner -loglevel error -re \
+    -f lavfi -i "testsrc2=size=640x480:rate=$fps" \
+    -c:v libx264 -g $((2 * fps)) -bf 2 -pix_fmt yuv420p \
+    -f rtsp -rtsp_transport tcp "$bframes_url" >"$work/ffmpeg-bframes.log" 2>&1 &
+bframes_pid=$!
+wait_for "the B-frame test stream" ffprobe -v error -rtsp_transport tcp -i "$bframes_url"
+
 status=0
 for transport in tcp udp; do
     out=$work/$transport.mp4
@@ -101,6 +114,14 @@ for transport in tcp udp; do
     fi
     python3 -I "$here/check_timing.py" "$out" "$frames" "$fps" "$start" "$end" || status=1
 done
+
+echo "== recording a stream with B-frames (must fail, naming them)"
+if "$RETINA_RECORD" --url "$bframes_url" --initial-timestamp permissive \
+    --duration 5 "$work/bframes.mp4" >"$work/bframes.log" 2>&1; then
+    echo "  ERROR: retina-record accepted a stream with B-frames"; status=1
+elif ! grep -q "the camera sends B-frames" "$work/bframes.log"; then
+    echo "  ERROR: the failure does not name B-frames:"; tail -5 "$work/bframes.log"; status=1
+fi
 
 if [ "$status" = 0 ]; then echo "end-to-end test passed"; else echo "end-to-end test FAILED"; fi
 exit "$status"
